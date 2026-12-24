@@ -789,21 +789,48 @@ class QtApp(QMainWindow):
         prefs["recording_mode"] = self.recording_mode
         self.overlay_prefs = save_overlay_prefs(prefs)
 
+    def _hide_unprotected_overlay(self, widget):
+        """Hide a live floating window whose display-affinity protection failed to apply."""
+        try:
+            if widget is self.overlay and hasattr(widget, "hide_overlay"):
+                widget.hide_overlay()
+            elif hasattr(widget, "hide_popup"):
+                widget.hide_popup()
+            elif hasattr(widget, "hide"):
+                widget.hide()
+        except Exception:
+            pass
+
     def set_recording_mode(self, enabled):
         self.recording_mode = bool(enabled)
         self.overlay_prefs["recording_mode"] = self.recording_mode
         set_overlay_allow_capture(self.recording_mode)
+        targets = []
         if self.overlay:
-            apply_overlay_capture_visibility(self.overlay, self.recording_mode)
-            apply_overlay_capture_visibility(getattr(self.overlay, "detail_popup", None), self.recording_mode)
+            targets.append(("悬浮窗", self.overlay))
+            detail_popup = getattr(self.overlay, "detail_popup", None)
+            if detail_popup is not None:
+                targets.append(("详情弹窗", detail_popup))
         if self.shop_highlight:
-            apply_overlay_capture_visibility(self.shop_highlight, self.recording_mode)
+            targets.append(("商店高亮框", self.shop_highlight))
+        failed = []
+        for label, widget in targets:
+            if not apply_overlay_capture_visibility(widget, self.recording_mode):
+                failed.append(label)
+                if not self.recording_mode:
+                    self._hide_unprotected_overlay(widget)
         self._persist_overlay_flags()
         if self.recording_mode:
-            self.set_status("已开启「录屏演示模式」：OBS / 录屏软件与截图工具现在可直接捕获悬浮窗、详情弹窗与商店高亮框。")
+            if failed:
+                self.set_status("已开启「录屏演示模式」，但部分窗口切换可捕获状态失败：" + "、".join(failed) + "。")
+            else:
+                self.set_status("已开启「录屏演示模式」：OBS / 录屏软件与截图工具现在可直接捕获悬浮窗、详情弹窗与商店高亮框。")
+        elif failed:
+            self.set_status("警告：防截屏保护恢复失败（" + "、".join(failed) + "），已隐藏未受保护的悬浮窗；请重启助手或检查系统权限。")
+            debug.record("overlay.capture_protection_restore_failed", failed=failed)
         else:
             self.set_status("已关闭「录屏演示模式」：悬浮窗已恢复防截屏隐藏（WDA_EXCLUDEFROMCAPTURE）。")
-        debug.record("overlay.recording_mode_changed", enabled=self.recording_mode)
+        debug.record("overlay.recording_mode_changed", enabled=self.recording_mode, failed=failed)
 
     def set_overlay_pref(self, key, enabled):
         val = bool(enabled)

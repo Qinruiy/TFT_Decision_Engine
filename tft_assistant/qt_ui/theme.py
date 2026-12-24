@@ -348,10 +348,11 @@ def set_overlay_allow_capture(allow: bool) -> bool:
 
 
 def apply_overlay_capture_visibility(widget, allow_capture: bool | None = None) -> bool:
-    """Immediately update Win32 SetWindowDisplayAffinity on a live overlay QWidget without restart."""
+    """Apply Win32 SetWindowDisplayAffinity and return True only when the system call succeeded."""
     if widget is None:
         return False
     allow = _OVERLAY_ALLOW_CAPTURE if allow_capture is None else bool(allow_capture)
+    ok = False
     try:
         hwnd = int(widget.winId())
         user = ctypes.windll.user32
@@ -359,12 +360,12 @@ def apply_overlay_capture_visibility(widget, allow_capture: bool | None = None) 
         user.SetWindowDisplayAffinity.restype = wintypes.BOOL
         affinity = 0x00000000 if allow else 0x00000011
         ok = bool(user.SetWindowDisplayAffinity(wintypes.HWND(hwnd), affinity))
-        excluded = (not allow) and ok
-        if hasattr(widget, "excluded_from_capture"):
-            widget.excluded_from_capture = excluded
-        return excluded
     except Exception:
-        return False
+        ok = False
+    excluded = (not allow) and ok
+    if hasattr(widget, "excluded_from_capture"):
+        widget.excluded_from_capture = excluded
+    return ok
 
 
 def configure_overlay_win32(widget):
@@ -402,6 +403,12 @@ def show_overlay_noactivate(widget):
         hwnd, excluded = configure_overlay_win32(widget)
         if hasattr(widget, "excluded_from_capture"):
             widget.excluded_from_capture = excluded
+        if (not _OVERLAY_ALLOW_CAPTURE and not excluded
+                and os.environ.get("QT_QPA_PLATFORM") != "offscreen"):
+            # Never leave an unprotected overlay visible when capture exclusion was requested.
+            # Headless offscreen tests have no real HWND/display and skip Win32 affinity checks.
+            widget.hide()
+            return
         user = ctypes.windll.user32
         user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                       ctypes.c_int, ctypes.c_int, wintypes.UINT]
