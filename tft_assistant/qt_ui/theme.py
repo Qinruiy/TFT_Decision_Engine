@@ -350,59 +350,136 @@ def set_overlay_allow_capture(allow: bool) -> bool:
 _WS_EX_LAYERED = 0x00080000
 
 
+def _clear_last_error():
+    try:
+        ctypes.set_last_error(0)
+    except Exception:
+        pass
+
+
+def _read_last_error():
+    try:
+        return int(ctypes.get_last_error())
+    except Exception:
+        return 0
+
+
+def _resolve_extended_style_api(user):
+    is64 = ctypes.sizeof(ctypes.c_void_p) == 8
+    get_ptr = getattr(user, "GetWindowLongPtrW", None) if is64 else getattr(user, "GetWindowLongW", None)
+    set_ptr = getattr(user, "SetWindowLongPtrW", None) if is64 else getattr(user, "SetWindowLongW", None)
+    if get_ptr is None:
+        get_ptr = getattr(user, "GetWindowLongW", None)
+    if set_ptr is None:
+        set_ptr = getattr(user, "SetWindowLongW", None)
+    return get_ptr, set_ptr
+
+
+def _configure_win32_fn(fn, argtypes, restype):
+    try:
+        fn.argtypes = argtypes
+        fn.restype = restype
+    except Exception:
+        pass
+
+
+def _get_extended_style(user, hwnd):
+    """Read GWL_EXSTYLE with SetLastError(0) / error checking; return None on failure."""
+    try:
+        get_ptr, _set_ptr = _resolve_extended_style_api(user)
+        if get_ptr is None:
+            return None
+        _configure_win32_fn(get_ptr, [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t)
+        _clear_last_error()
+        value = get_ptr(wintypes.HWND(hwnd), -20)
+        error = _read_last_error()
+        if type(value) is not int:
+            return None
+        if value == 0 and error != 0:
+            return None
+        return int(value) & 0xFFFFFFFF
+    except Exception:
+        return None
+
+
+def _set_extended_style(user, hwnd, value):
+    """Write GWL_EXSTYLE with SetLastError(0) / error checking per SetWindowLongPtrW docs."""
+    try:
+        _get_ptr, set_ptr = _resolve_extended_style_api(user)
+        if set_ptr is None:
+            return False
+        _configure_win32_fn(set_ptr, [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t], ctypes.c_ssize_t)
+        _clear_last_error()
+        result = set_ptr(wintypes.HWND(hwnd), -20, int(value))
+        error = _read_last_error()
+        if type(result) is not int:
+            return False
+        if result == 0 and error != 0:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _set_display_affinity_hwnd(user, hwnd, affinity):
     """Call SetWindowDisplayAffinity safely on layered (translucent) overlay windows.
 
     Windows rejects SetWindowDisplayAffinity with ERROR_NOT_ENOUGH_MEMORY (8) while
     WS_EX_LAYERED is set, which Qt applies to WA_TranslucentBackground windows on
-    creation.  Temporarily clear WS_EX_LAYERED for the call, then restore it, and
-    verify the resulting affinity when GetWindowDisplayAffinity is available.
+    creation.  Temporarily clear WS_EX_LAYERED for the call, then restore only that
+    bit on top of the current extended style (preserving concurrent style changes),
+    and verify the final affinity readback after the layered bit is restored.
     """
     try:
         set_aff = user.SetWindowDisplayAffinity
+        get_aff = user.GetWindowDisplayAffinity
     except Exception:
         return False
-    original_ex = None
-    get_ptr = set_ptr = None
-    try:
-        is64 = ctypes.sizeof(ctypes.c_void_p) == 8
-        get_ptr = user.GetWindowLongPtrW if is64 else user.GetWindowLongW
-        set_ptr = user.SetWindowLongPtrW if is64 else user.SetWindowLongW
-        get_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
-        get_ptr.restype = ctypes.c_ssize_t
-        set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-        set_ptr.restype = ctypes.c_ssize_t
-        ex_style = get_ptr(wintypes.HWND(hwnd), -20)
-        if type(ex_style) is int and (ex_style & _WS_EX_LAYERED):
-            original_ex = ex_style
-            set_ptr(wintypes.HWND(hwnd), -20, ex_style & ~_WS_EX_LAYERED)
-    except Exception:
-        original_ex = None
-    try:
-        set_aff.argtypes = [wintypes.HWND, wintypes.DWORD]
-        set_aff.restype = wintypes.BOOL
-        ok = bool(set_aff(wintypes.HWND(hwnd), affinity))
-        if ok:
-            try:
-                get_aff = user.GetWindowDisplayAffinity
-                get_aff.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-                get_aff.restype = wintypes.BOOL
-                current = wintypes.DWORD(0)
-                query = get_aff(wintypes.HWND(hwnd), ctypes.byref(current))
-                # Real ctypes BOOL returns int; Mock-based tests return a Mock and skip enforcement.
-                if type(query) in (int, bool):
-                    ok = bool(query) and int(current.value) == int(affinity)
-            except Exception:
-                ok = False
-        return ok
-    except Exception:
+    original_ex = _get_extended_style(user, hwnd)
+    if original_ex is None:
         return False
+    was_layered = bool(original_ex & _WS_EX_LAYERED)
+    if was_layered:
+        if not _set_extended_style(user, hwnd, original_ex & ~_WS_EX_LAYERED):
+            return False
+
+    set_ok = False
+    restore_ok = True
+    try:
+        try:
+            _configure_win32_fn(set_aff, [wintypes.HWND, wintypes.DWORD], wintypes.BOOL)
+            _clear_last_error()
+            result = set_aff(wintypes.HWND(hwnd), int(affinity))
+            set_ok = type(result) is int and result != 0
+        except Exception:
+            set_ok = False
     finally:
-        if original_ex is not None and set_ptr is not None:
-            try:
-                set_ptr(wintypes.HWND(hwnd), -20, original_ex)
-            except Exception:
-                pass
+        if was_layered:
+            current_ex = _get_extended_style(user, hwnd)
+            if current_ex is None:
+                restore_ok = False
+            else:
+                target_ex = current_ex | _WS_EX_LAYERED
+                if target_ex != current_ex and not _set_extended_style(user, hwnd, target_ex):
+                    restore_ok = False
+                final_ex = _get_extended_style(user, hwnd)
+                if final_ex is None or not (final_ex & _WS_EX_LAYERED):
+                    restore_ok = False
+    if not set_ok or not restore_ok:
+        return False
+    try:
+        _configure_win32_fn(get_aff, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL)
+        current = wintypes.DWORD(0)
+        _clear_last_error()
+        query = get_aff(wintypes.HWND(hwnd), ctypes.byref(current))
+        if type(query) is not int or query == 0:
+            return False
+        readback = current.value
+        if type(readback) is not int or int(readback) != int(affinity):
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def apply_overlay_capture_visibility(widget, allow_capture: bool | None = None) -> bool:
@@ -429,17 +506,21 @@ def configure_overlay_win32(widget):
     try:
         hwnd = int(widget.winId())
         user = ctypes.windll.user32
-        get_ptr = user.GetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else user.GetWindowLongW
-        set_ptr = user.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else user.SetWindowLongW
-        get_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
-        get_ptr.restype = ctypes.c_ssize_t
-        set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-        set_ptr.restype = ctypes.c_ssize_t
-        # WS_EX_NOACTIVATE (0x08000000) | WS_EX_TOOLWINDOW (0x00000080), clear WS_EX_APPWINDOW
-        ex_style = (get_ptr(wintypes.HWND(hwnd), -20) | 0x08000080) & ~0x00040000
-        set_ptr(wintypes.HWND(hwnd), -20, ex_style)
+        ex_style = _get_extended_style(user, hwnd)
+        if ex_style is None:
+            return 0, False
+        ex_style = (ex_style | 0x08000080) & ~0x00040000
+        if not _set_extended_style(user, hwnd, ex_style):
+            return 0, False
         # Detach owner so minimizing main window never hides this overlay.
-        set_ptr(wintypes.HWND(hwnd), -8, 0)
+        _get_ptr, set_ptr = _resolve_extended_style_api(user)
+        if set_ptr is not None:
+            try:
+                _configure_win32_fn(set_ptr, [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t], ctypes.c_ssize_t)
+                _clear_last_error()
+                set_ptr(wintypes.HWND(hwnd), -8, 0)
+            except Exception:
+                pass
         affinity = 0x00000000 if _OVERLAY_ALLOW_CAPTURE else 0x00000011
         ok = _set_display_affinity_hwnd(user, hwnd, affinity)
         excluded = (not _OVERLAY_ALLOW_CAPTURE) and ok
