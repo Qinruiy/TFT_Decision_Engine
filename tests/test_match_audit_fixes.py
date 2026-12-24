@@ -852,6 +852,1011 @@ class MatchAuditRegressionTests(unittest.TestCase):
         self.assertIn("DA_Olaf19", matched_ids)
         self.assertIn("DA_Shyvana19", matched_ids)
 
+    def test_match10_trait_solver_parse_trait_starvation_armory_exit_pillar_replace_and_late_rhythm(self):
+        import queue
+        import time
+        from tft_assistant.board_directions import BoardScanStabilizer
+        from tft_assistant.board_scanner import _parse_trait, _resolve_shop_champion
+        from tft_assistant.overlay_model import _infer_board_ids, pacing_advice
+        from tft_assistant.s19_mechanics import infer_board_units_from_traits, load_s19_mechanics
+        from tft_assistant.qt_ui.app import QtApp
+
+        # 1) _parse_trait: omitted '1' on left rail must be count=1 (active=True for 1/1 unique, False for 1/2)
+        t_garen = _parse_trait("合成器浪潮", 0.96, self.catalog)
+        self.assertIsNotNone(t_garen)
+        self.assertEqual(t_garen["count"], 1)
+        self.assertTrue(t_garen["active"])
+        t_sera = _parse_trait("明日新星", 0.95, self.catalog)
+        self.assertIsNotNone(t_sera)
+        self.assertEqual(t_sera["count"], 1)
+        self.assertTrue(t_sera["active"])
+        t_swift = _parse_trait("迅击鼓手", 0.94, self.catalog)
+        self.assertIsNotNone(t_swift)
+        self.assertEqual(t_swift["count"], 1)
+        self.assertFalse(t_swift["active"])
+        # Trailing colon / fullwidth punctuation on 1-char champion name ('蔚:')
+        self.assertEqual(_resolve_shop_champion("蔚:", self.catalog), "DA_Vi19")
+        self.assertEqual(_resolve_shop_champion("蔚：", self.catalog), "DA_Vi19")
+
+        # 2) Exact Trait-to-Champion Solver: Match-10 Stage 4-5 (6 units, NO Damage Recap, NO prior)
+        mech = load_s19_mechanics()
+        by_name = {v["name"]: k for k, v in mech["traits"].items()}
+        traits_45 = [
+            {"id": "DA_Seraphine19_RisingStarTrait", "count": 1, "active": True},
+            {"id": by_name["高能流行"], "count": 4, "active": True},
+            {"id": by_name["主唱"], "count": 2, "active": True},
+            {"id": by_name["法师"], "count": 2, "active": True},
+            {"id": by_name["编舞师"], "count": 1, "active": False},
+            {"id": by_name["迅击鼓手"], "count": 1, "active": False},
+            {"id": by_name["音乐制作人"], "count": 1, "active": False},
+            {"id": by_name["摇滚恶魔"], "count": 1, "active": False},
+        ]
+        res_45 = infer_board_units_from_traits(traits_45, level=6)
+        self.assertEqual(res_45["mode"], "exact")
+        self.assertEqual(
+            res_45["certain"],
+            {"DA_Kobuko19", "DA_Ziggs19", "DA_Tristana19", "DA_Swain19", "DA_Lulu19", "DA_Seraphine19_Indie"},
+        )
+
+        # 3) Overflow-aware Trait Solver: Match-10 Stage 6-3 (9 units, NO Damage Recap, '2+' hidden inactive traits!)
+        traits_63 = [
+            {"id": by_name["高能流行"], "count": 5, "active": True},
+            {"id": by_name["合成器浪潮"], "count": 1, "active": True},
+            {"id": by_name["气氛大王"], "count": 1, "active": True},
+            {"id": "DA_Seraphine19_SuperstarTrait", "count": 1, "active": True},
+            {"id": by_name["马里亚奇"], "count": 1, "active": True},
+            {"id": by_name["编舞师"], "count": 3, "active": True},
+            {"id": by_name["主唱"], "count": 2, "active": True},
+            {"id": by_name["法师"], "count": 2, "active": True},
+            {"id": by_name["迅击鼓手"], "count": 1, "active": False},
+        ]
+        locked_roster = {
+            "DA_Kobuko19", "DA_Seraphine19_Indie", "DA_Ziggs19", "DA_Teemo19",
+            "DA_Garen19", "DA_Swain19", "DA_Tristana19", "DA_Lulu19",
+        }
+        inferred_63 = _infer_board_ids({"stage": "6-3", "level": 9, "traits": traits_63, "recap_units": []}, preferred_ids=locked_roster)
+        self.assertTrue(locked_roster.issubset(inferred_63))
+        self.assertIn("DA_Nidalee19", inferred_63)
+
+        # 4) BoardScanStabilizer recap persistence when Damage Recap panel closes, and pruning when trait vanishes
+        stab = BoardScanStabilizer()
+        s1 = stab.stabilize({
+            "stage": "6-1", "level": 8,
+            "traits": traits_63,
+            "recap_units": [{"id": "DA_Kobuko19", "name": "可酷伯", "stars": 3, "stars_known": True}],
+        }, now_ts=100.0)
+        self.assertEqual(len(s1["recap_units"]), 1)
+        # 40s later (past 18s frame window), Damage Recap closed -> Kobuko still preserved because traits still match!
+        s2 = stab.stabilize({"stage": "6-3", "level": 9, "traits": traits_63, "recap_units": []}, now_ts=140.0)
+        self.assertTrue(any(u["id"] == "DA_Kobuko19" for u in s2["recap_units"]))
+        # If player sells Kobuko and 高能流行 disappears -> pruned cleanly!
+        s3 = stab.stabilize({
+            "stage": "6-4", "level": 9,
+            "traits": [{"id": by_name["法师"], "count": 2, "active": True}],
+            "recap_units": [],
+        }, now_ts=150.0)
+        self.assertFalse(any(u["id"] == "DA_Kobuko19" for u in s3["recap_units"]))
+
+        # 5) Late-game reroll rhythm advice at Level 9 Stage 6-3 must NOT say "5级慢D" or "存 50 利息"
+        rhy = pacing_advice("6-3", 9, 3, "5级赌狗", "高能流行·可酷伯")
+        self.assertNotIn("5级", rhy)
+        self.assertNotIn("50 利息", rhy)
+
+        # 6) Instant Armory auto-exit when shop reappears + no starvation + pillar tier-sibling replaces hover guess
+        dummy = QtApp.__new__(QtApp)
+        dummy.closed = False
+        dummy.capture_generation = 1
+        dummy.shop_scan_busy = True
+        dummy.board_scan_busy = False
+        dummy.busy = False
+        dummy.auto_board_scan = True
+        dummy.detected_layout = "pvp"
+        dummy.shop_scan_results = queue.Queue()
+        dummy._last_shop_activity_ts = 0.0
+        dummy._last_armory_trigger_ts = 0.0
+        dummy.last_board_scan_time = time.monotonic() - 10.0
+        dummy.last_auto_board_attempt = 0.0
+        dummy.last_board_scan = {
+            "stage": "4-2", "level": 6,
+            "armory_kind": "artifact",
+            "armory_choices": ["DA_Artifact_LightshieldCrest", "DA_Artifact_Mittens", "DA_Artifact_EternalPact", "DA_Artifact_NavoriFlickerblade"],
+            "artifact_choices": ["DA_Artifact_LightshieldCrest", "DA_Artifact_Mittens", "DA_Artifact_EternalPact", "DA_Artifact_NavoriFlickerblade"],
+            "shop_units": [None, None, None, None, None],
+        }
+        dummy.unlocked_champions = set()
+        dummy.stage1_bought_counts = {}
+        dummy._track_stage1_shop_purchases = lambda *a, **k: None
+        dummy._record_unlocked_champions = lambda *a, **k: None
+        dummy.ranking_catalog = self.catalog
+        dummy.catalog = self.catalog
+
+        # Normal 5-card shop returns -> instantly clears armory_choices!
+        dummy.shop_scan_results.put((
+            ["DA_Tristana19", "DA_Renata19", "DA_Qiyana19", "DA_Zoe19", "DA_Kennen19"],
+            ["崔丝塔娜", "烈娜塔·戈拉斯克", "奇亚娜", "佐伊", "凯南"],
+            "pvp", 40.0, 1, None,
+        ))
+        dummy.drain_shop_scan()
+        self.assertNotIn("armory_choices", dummy.last_board_scan)
+        self.assertNotIn("artifact_choices", dummy.last_board_scan)
+
+        # Pillar tier-sibling (DA_BandOfThievesIIPlus) replaces wrong 3-2 hover_at_close guess (DA_ChampDeliveryPlus)!
+        dummy.owned_augments = ["DA_Warpath", "DA_ChampDeliveryPlus"]
+        dummy._user_removed_augments = set()
+        dummy._pillar_confirm_votes = {}
+        dummy._recent_modal_choices = {"DA_BandOfThieves", "DA_Recombobulator", "DA_ChampDeliveryPlus"}
+        dummy._last_auto_aug_round = {
+            "picked": "DA_ChampDeliveryPlus",
+            "choices": ["DA_BandOfThieves", "DA_Recombobulator", "DA_ChampDeliveryPlus"],
+            "stage": "3-2",
+            "via": "hover_at_close",
+        }
+        dummy._pending_aug_pick = None
+        dummy.state = type("S", (), {"augments": []})()
+        dummy._save_active_match_state = lambda: None
+        dummy.last_direction_sig = "sig"
+        # Two pillar confirmations for DA_BandOfThievesIIPlus (tier sibling of DA_BandOfThieves)
+        dummy._sync_pillar_augments(["DA_BandOfThievesIIPlus"], self.catalog)
+        dummy._sync_pillar_augments(["DA_BandOfThievesIIPlus"], self.catalog)
+        self.assertEqual(dummy.owned_augments, ["DA_Warpath", "DA_BandOfThievesIIPlus"])
+
+    def test_carousel_instant_slam_fast9_econ_symmetry_and_low_hp_survival_mode(self):
+        from tft_assistant.board_directions import BoardScanStabilizer
+        from tft_assistant.comp_library import CompLibrary
+        from tft_assistant.lookup import compare_augments
+        from tft_assistant.overlay_model import craftable_and_carousel, pacing_advice
+
+        # 1) Carousel priority: 主C needs 3x BF Sword items and holds [Gloves, Cloak, Bow] (ready to instant-slam!),
+        #    while 主坦 needs Warmogs (Belt+Belt) + Sunfire (Belt+Vest) + Bramble (Vest+Vest) with 0 instant slams.
+        #    BF Sword MUST rank #1 with instant_item populated (NEVER un-craftable Belt/Vest!).
+        recipes = (self.catalog.pack.get("academy") or {}).get("recipes") or self.catalog.pack.get("recipes", {})
+
+        def _mk_item(iid: str, nm: str) -> dict:
+            return {
+                "id": iid,
+                "name": nm,
+                "components": [{"id": c, "name": self.catalog.name(c)} for c in (recipes.get(iid) or ())],
+            }
+
+        details = {
+            "id": "synthetic_bf_carousel",
+            "name": "测试大剑选秀阵",
+            "pace_badge": "速8",
+            "gear": [
+                {
+                    "primary": True,
+                    "unit": {"id": "DA_Jinx19", "name": "金克丝"},
+                    "summary": [
+                        _mk_item("DA_InfinityEdge", "无尽之刃"),
+                        _mk_item("DA_Bloodthirster", "饮血剑"),
+                        _mk_item("DA_GiantSlayer", "巨人杀手"),
+                    ],
+                },
+                {
+                    "unit": {"id": "DA_Yorick19", "name": "约里克"},
+                    "summary": [
+                        _mk_item("DA_WarmogsArmor", "狂徒铠甲"),
+                        _mk_item("DA_SunfireCape", "日炎斗篷"),
+                        _mk_item("DA_BrambleVest", "棘刺背心"),
+                    ],
+                },
+            ],
+        }
+        scan_norm = {
+            "stage": "3-4", "level": 6, "gold": 40, "hp": 76,
+            "inventory_components": {
+                "DA_Component_SparringGloves": 1,
+                "DA_Component_NegatronCloak": 1,
+                "DA_Component_RecurveBow": 1,
+            },
+            "equipped_items": [], "inventory_items": [],
+        }
+        hints_norm = craftable_and_carousel(scan_norm, details, self.catalog)
+        self.assertTrue(hints_norm["carousel_components"])
+        top_pick = hints_norm["carousel_components"][0]
+        self.assertEqual(top_pick["id"], "DA_Component_BFSword")
+        self.assertTrue(top_pick.get("instant_item"))
+
+        # 2) Low-HP emergency survival mode (hp=24 at Stage 4-2):
+        #    - pacing_advice overrides Fast-9/save-gold into emergency roll-down survival advice
+        #    - craftable_and_carousel bypasses "防手滑" and surfaces "应合尽合" emergency slam advice
+        rhy_low = pacing_advice("4-5", 7, 45, "速9", "五杀·莫德凯撒", hp=23)
+        self.assertIn("残血锁血", rhy_low)
+        self.assertIn("23", rhy_low)
+
+        scan_low = {
+            "stage": "4-2", "level": 7, "gold": 32, "hp": 24,
+            "inventory_components": {
+                "DA_Component_ChainVest": 1,
+                "DA_Component_NegatronCloak": 1,
+                "DA_Component_SparringGloves": 1,
+            },
+            "equipped_items": [], "inventory_items": [],
+        }
+        hints_low = craftable_and_carousel(scan_low, details, self.catalog)
+        caution = hints_low.get("craft_caution_line") or ""
+        self.assertIn("残血锁血", caution)
+        self.assertIn("应合尽合", caution)
+
+        # 3) Fast-9 0-econ symmetry at 3-2 (already took 1 combat augment at 2-1 -> boost econ/XP strongly!)
+        #    AND Low-HP (hp=24) guard penalizes slow econ while boosting combat!
+        mt = CompLibrary(self.catalog, "metatft")
+        fast9_cid = next(
+            (c["id"] for c in mt.entries() if "速9" in str(mt.details(c["id"]).get("pace_badge") or "")),
+            None,
+        )
+        if fast9_cid:
+            # Find one pure/fast_level econ augment and one generic combat augment present in catalog
+            aug_map = self.catalog.entities.get("augments") or {}
+            econ_id = next((k for k in ("DA_Epoch", "DA_PatientStudy", "DA_RichGetRicher", "DA_HedgeFund", "DA_MoneyMonsoon") if k in aug_map), None)
+            combat_id = next((k for k in ("DA_TonsOfStatsI", "DA_HealingOrbsII", "DA_CyberneticUplink_Gold") if k in aug_map), None)
+            if econ_id and combat_id:
+                cmp_healthy = compare_augments(
+                    self.catalog, [econ_id, combat_id, ""], "3-2", fast9_cid,
+                    scan={"stage": "3-2", "level": 6, "hp": 82},
+                    owned_augments=[combat_id],
+                )
+                by_h = {c["id"]: c for c in cmp_healthy["choices"]}
+                self.assertGreater(by_h[econ_id]["comp_delta"], 0.8)
+
+                cmp_lowhp = compare_augments(
+                    self.catalog, [econ_id, combat_id, ""], "3-2", fast9_cid,
+                    scan={"stage": "3-2", "level": 6, "hp": 24},
+                    owned_augments=[combat_id],
+                )
+                by_l = {c["id"]: c for c in cmp_lowhp["choices"]}
+                self.assertGreater(by_l[combat_id]["comp_delta"], by_h[combat_id]["comp_delta"])
+                self.assertLess(by_l[econ_id]["comp_delta"], by_h[econ_id]["comp_delta"])
+
+        # 4) BoardScanStabilizer preserves HP across dimmed frames (e.g. Augment modal / Carousel)
+        stab = BoardScanStabilizer()
+        s1 = stab.stabilize({"stage": "4-1", "level": 7, "gold": 40, "hp": 28, "traits": []}, now_ts=10.0)
+        self.assertEqual(s1["hp"], 28)
+        s2 = stab.stabilize({"stage": "4-2", "level": 7, "gold": 40, "hp": None, "traits": []}, now_ts=40.0)
+        self.assertEqual(s2["hp"], 28)
+
+    def test_instant_2star_stop_highlight_via_buy_count_external_copy_and_manual_toggle(self):
+        from tft_assistant.overlay_model import _confirmed_unit_stars, _shop_highlight_slots
+        from tft_assistant.qt_ui.app import QtApp
+
+        # Full-match zero-false-positive purchase counter + external board copies + manual portrait toggle
+        dummy = QtApp.__new__(QtApp)
+        dummy.match_bought_counts = {}
+        dummy.external_unit_copies = {}
+        dummy.inferred_unit_stars = {}
+        dummy.manual_unit_stars = {}
+        dummy._prev_match_shop = None
+        dummy._prev_match_upgrade_slots = [False] * 5
+        dummy._match_counted_slots = {}
+        dummy.last_board_scan = {"shop_units": [], "recap_units": []}
+        dummy.ranking_catalog = self.catalog
+        dummy.catalog = self.catalog
+        dummy.set_status = lambda msg: None
+        dummy.update_overlay = lambda: None
+
+        # Case A (Match 11 Regression): Buying ONLY 1 copy MUST NEVER falsely mark 2★ even if click-flash sets upgrade_glow=True!
+        dummy._track_match_shop_purchases(
+            ["DA_Zoe19", "DA_Jinx19", "DA_Kennen19", "DA_Gnar19", "DA_Lulu19"],
+            [False, True, False, False, False],
+        )
+        changed = dummy._track_match_shop_purchases(
+            ["DA_Zoe19", None, "DA_Kennen19", "DA_Gnar19", "DA_Lulu19"],
+            [False, False, False, False, False],
+        )
+        self.assertFalse(changed)
+        self.assertEqual(dummy.inferred_unit_stars.get("DA_Jinx19"), None)
+
+        # Case B: External copy on board (orb/carousel, 0 shop buys) + 2 shop buys = 3 copies -> INSTANT 2★!
+        dummy._record_external_board_copies({"recap_units": [{"id": "DA_Swain19", "stars": 1, "stars_known": True}]})
+        self.assertEqual(dummy.external_unit_copies.get("DA_Swain19"), 1)
+        for _ in range(2):
+            dummy._track_match_shop_purchases(["DA_Zoe19", "DA_Swain19", "DA_Kennen19", "DA_Gnar19", "DA_Lulu19"])
+            dummy._track_match_shop_purchases(["DA_Zoe19", None, "DA_Kennen19", "DA_Gnar19", "DA_Lulu19"])
+            dummy._track_match_shop_purchases(["DA_Ahri19", "DA_Vi19", "DA_Jinx19", "DA_Sona19", "DA_Ekko19"])
+        self.assertEqual(dummy.inferred_unit_stars.get("DA_Swain19"), 2)
+
+        # Verify shop highlight immediately stops for non-3-star DA_Swain19 while keeping 1-buy DA_Jinx19 lit!
+        dummy._inject_unit_star_overrides(dummy.last_board_scan)
+        dummy.last_board_scan["shop_units"] = ["DA_Swain19", "DA_Jinx19", None, None, None]
+        hl = _shop_highlight_slots(
+            dummy.last_board_scan,
+            roster_ids=["DA_Swain19", "DA_Jinx19"],
+            three_star_ids=[],
+            catalog=self.catalog,
+        )
+        hl_ids = [s["id"] for s in hl]
+        self.assertNotIn("DA_Swain19", hl_ids)
+        self.assertIn("DA_Jinx19", hl_ids)
+
+        # Case C: Buy 3 normal Garens across 3 rolls -> INSTANT 2★ via buy_count >= 3!
+        for _ in range(3):
+            dummy._track_match_shop_purchases(["DA_Zoe19", "DA_Garen19", "DA_Kennen19", "DA_Gnar19", "DA_Lulu19"])
+            dummy._track_match_shop_purchases(["DA_Zoe19", None, "DA_Kennen19", "DA_Gnar19", "DA_Lulu19"])
+            dummy._track_match_shop_purchases(["DA_Ahri19", "DA_Vi19", "DA_Jinx19", "DA_Sona19", "DA_Ekko19"])
+        self.assertEqual(dummy.inferred_unit_stars.get("DA_Garen19"), 2)
+
+        # Case D: 1-click manual portrait toggle resumes highlighting (1★) or forces stop (2★)
+        dummy.toggle_manual_unit_star("DA_Swain19", is_three_star=False)
+        self.assertEqual(_confirmed_unit_stars(dummy.last_board_scan).get("DA_Swain19"), 1)
+        dummy.toggle_manual_unit_star("DA_Swain19", is_three_star=False)
+        self.assertEqual(_confirmed_unit_stars(dummy.last_board_scan).get("DA_Swain19"), 2)
+
+    def test_comp_pool_augment_guard_unlocked_econ_balance_and_anti_hoarding_tempo_slams(self):
+        from tft_assistant.comp_library import CompLibrary
+        from tft_assistant.lookup import compare_augments, hero_augment_unlock
+        from tft_assistant.overlay_model import craftable_and_carousel
+
+        mt = CompLibrary(self.catalog, "metatft")
+        # Pick 2 Fast-8/9 comps as the user's fixed Comp Pool (excluding any Hero Augment comp)
+        fast_pool = [
+            c["id"] for c in mt.entries()
+            if any(k in str(mt.details(c["id"]).get("pace_badge") or "") for k in ("速8", "速9"))
+        ][:3]
+        self.assertTrue(fast_pool)
+
+        # 1) Hero Augment outside the user's fixed Comp Pool must be penalized & tagged "不在推荐池"
+        hero_aug_id = None
+        for aid in (self.catalog.entities.get("augments") or {}):
+            u = hero_augment_unlock(self.catalog, aid)
+            if u and str(u.get("id")) not in set(fast_pool):
+                hero_aug_id = aid
+                break
+        aug_map = self.catalog.entities.get("augments") or {}
+        econ_id = next((k for k in ("DA_Epoch", "DA_PatientStudy", "DA_RichGetRicher", "DA_HedgeFund", "DA_MoneyMonsoon") if k in aug_map), None)
+        combat_id = next((k for k in ("DA_TonsOfStatsI", "DA_HealingOrbsII", "DA_CyberneticUplink_Gold") if k in aug_map), None)
+        if hero_aug_id and econ_id and combat_id:
+            cmp_pool = compare_augments(
+                self.catalog, [hero_aug_id, econ_id, combat_id], "2-1", None,
+                scan={"stage": "2-1", "level": 4, "hp": 100},
+                allowed_comps=set(fast_pool),
+            )
+            by_id = {c["id"]: c for c in cmp_pool["choices"]}
+            self.assertEqual(by_id[hero_aug_id]["fit_tag"], "不在推荐池")
+            self.assertLessEqual(by_id[hero_aug_id]["comp_delta"], -1.5)
+            # Unlocked 2-1 with Fast-8/9 pool gives econ strong positive adjustment
+            self.assertGreaterEqual(by_id[econ_id]["comp_delta"], 0.65)
+
+        # 2) Unlocked 3-2 after taking 1 combat augment at 2-1 -> econ gets >= +0.55 even without locking a comp!
+        if econ_id and combat_id:
+            cmp_32 = compare_augments(
+                self.catalog, [econ_id, combat_id, ""], "3-2", None,
+                scan={"stage": "3-2", "level": 6, "hp": 84},
+                owned_augments=[combat_id],
+            )
+            by_32 = {c["id"]: c for c in cmp_32["choices"]}
+            self.assertGreaterEqual(by_32[econ_id]["comp_delta"], 0.55)
+
+        # 3) Anti-hoarding tempo slam: 4 raw components on bench in Stage 2-5 with NO exact BiS craftable
+        #    -> proactively suggests slamming a substitute/tempo item ("合过渡保血") instead of hoarding!
+        recipes = (self.catalog.pack.get("academy") or {}).get("recipes") or self.catalog.pack.get("recipes", {})
+        def _mk(iid, nm):
+            return {"id": iid, "name": nm, "components": [{"id": c, "name": self.catalog.name(c)} for c in (recipes.get(iid) or ())]}
+        det = {
+            "id": "synthetic_hoard",
+            "name": "测试防屯装备阵",
+            "pace_badge": "速8",
+            "gear": [
+                {"primary": True, "unit": {"id": "DA_Jinx19", "name": "金克丝"},
+                 "summary": [_mk("DA_InfinityEdge", "无尽之刃"), _mk("DA_GiantSlayer", "巨人杀手")]},
+                {"unit": {"id": "DA_Yorick19", "name": "约里克"},
+                 "summary": [_mk("DA_WarmogsArmor", "狂徒铠甲")]},
+            ],
+        }
+        # Bench has 4 components: Vest + Cloak + Tear + Rod (none forms IE/GS/Warmogs, yet Gargoyle/Adaptive/Ionic are slam-able!)
+        scan_hoard = {
+            "stage": "2-5", "level": 5, "gold": 30, "hp": 86,
+            "inventory_components": {
+                "DA_Component_ChainVest": 1,
+                "DA_Component_NegatronCloak": 1,
+                "DA_Component_TearOfTheGoddess": 1,
+                "DA_Component_NeedlesslyLargeRod": 1,
+            },
+            "equipped_items": [], "inventory_items": [],
+        }
+        h_hoard = craftable_and_carousel(scan_hoard, det, self.catalog)
+        self.assertEqual(h_hoard["craftable_now"], [])
+        self.assertIn("合过渡保血", h_hoard.get("tempo_slam_line") or "")
+        self.assertIn("4 件散件", h_hoard.get("tempo_slam_line") or "")
+
+    def test_match11_special_augments_recommend_comps_lotus_skips_ie_jg_and_anvil_gap_interp(self):
+        from PIL import Image, ImageDraw
+        from tft_assistant.artifact_anvil import locate_anvil_icon_row
+        from tft_assistant.artifacts import compare_armory_choices
+        from tft_assistant.comp_library import CompLibrary
+        from tft_assistant.lookup import compare_augments
+        from tft_assistant.overlay_model import build_overlay_payload, craftable_and_carousel, pacing_advice
+
+        # 1) Prismatic Quest / Trait Emblem augments directly recommend matching comps on augment cards!
+        cmp_res = compare_augments(
+            self.catalog,
+            ["DA_19_IonicSparkPrismaticTour", "DA_19_PentakillPrismaticTour", "DA_JeweledLotus_II"],
+            "2-1",
+            None,
+            scan={"stage": "2-1", "level": 4, "hp": 100},
+        )
+        by_id = {c["id"]: c for c in cmp_res["choices"]}
+        ionic_line = by_id["DA_19_IonicSparkPrismaticTour"].get("recommended_comps_line") or ""
+        penta_line = by_id["DA_19_PentakillPrismaticTour"].get("recommended_comps_line") or ""
+        lotus_line = by_id["DA_JeweledLotus_II"].get("recommended_comps_line")
+        self.assertIn("🎯 推荐走：", ionic_line)
+        self.assertIn("离子火花", ionic_line)
+        self.assertIn("🎯 推荐走：", penta_line)
+        self.assertIn("五杀", penta_line)
+        # Generic non-special augment should NOT spam a recommended comp line
+        self.assertIsNone(lotus_line)
+
+        # Verify overlay payload carries recommended_comps_line on augment cards
+        payload_aug = build_overlay_payload(
+            {"stage": "2-1", "augment_choices": ["DA_19_IonicSparkPrismaticTour", "DA_JeweledLotus_II", "DA_19_KDACrown"]},
+            self.catalog,
+        )
+        self.assertEqual(payload_aug["mode"], "augments")
+        aug_items = {it["id"]: it for it in payload_aug["items"]}
+        self.assertIn("离子火花", aug_items["DA_19_IonicSparkPrismaticTour"].get("recommended_comps_line") or "")
+        self.assertIn("K/DA", aug_items["DA_19_KDACrown"].get("recommended_comps_line") or "")
+
+        # 2) Owning Jeweled Lotus I/II skips & substitutes IE and JG across gear crafting, carousel & armory!
+        recipes = (self.catalog.pack.get("academy") or {}).get("recipes") or self.catalog.pack.get("recipes", {})
+        def _mk(iid, nm):
+            return {"id": iid, "name": nm, "components": [{"id": c, "name": self.catalog.name(c)} for c in (recipes.get(iid) or ())]}
+        det_crit = {
+            "id": "synthetic_crit_comp",
+            "name": "测试双爆阵",
+            "pace_badge": "速9",
+            "gear": [
+                {
+                    "primary": True,
+                    "unit": {"id": "DA_Jinx19", "name": "金克丝"},
+                    "summary": [_mk("DA_GuinsoosRageblade", "鬼索的狂暴之刃"), _mk("DA_InfinityEdge", "无尽之刃"), _mk("DA_JeweledGauntlet", "珠光护手")],
+                    "choices": [_mk("DA_GuinsoosRageblade", "鬼索的狂暴之刃"), _mk("DA_InfinityEdge", "无尽之刃"), _mk("DA_GiantSlayer", "巨人杀手"), _mk("DA_Deathblade", "死亡之刃")],
+                },
+            ],
+        }
+        scan_crit = {
+            "stage": "4-2", "level": 8, "gold": 20, "hp": 60,
+            "inventory_components": {
+                "DA_Component_BFSword": 1,
+                "DA_Component_SparringGloves": 1,
+                "DA_Component_NeedlesslyLargeRod": 1,
+            },
+            "equipped_items": ["DA_GuinsoosRageblade"],
+            "inventory_items": [],
+        }
+        # Without Lotus -> recommends crafting IE & JG
+        h_no_lotus = craftable_and_carousel(scan_crit, det_crit, self.catalog, owned_augments=[])
+        miss_no = {m["id"] for m in h_no_lotus["missing_items"]}
+        self.assertIn("DA_InfinityEdge", miss_no)
+        self.assertIn("DA_JeweledGauntlet", miss_no)
+
+        # With Jeweled Lotus II -> IE and JG are replaced with pure scaling alternatives (never recommended!)
+        h_lotus = craftable_and_carousel(scan_crit, det_crit, self.catalog, owned_augments=["DA_JeweledLotus_II"])
+        miss_yes = {m["id"] for m in h_lotus["missing_items"]}
+        craft_yes = {c["id"] for c in h_lotus["craftable_now"]}
+        self.assertNotIn("DA_InfinityEdge", miss_yes)
+        self.assertNotIn("DA_JeweledGauntlet", miss_yes)
+        self.assertNotIn("DA_InfinityEdge", craft_yes)
+        self.assertNotIn("DA_JeweledGauntlet", craft_yes)
+        self.assertTrue(h_lotus.get("lotus_replaced"))
+
+        # Completed Anvil / Radiant Armory with Jeweled Lotus II penalizes & tags IE / JG as "暴击重叠"!
+        mt = CompLibrary(self.catalog, "metatft")
+        jinx_comp = next((c["id"] for c in mt.entries() if "金克丝" in c.get("name", "")), None)
+        arm = compare_armory_choices(
+            self.catalog,
+            "completed",
+            ["DA_InfinityEdge", "DA_JeweledGauntlet", "DA_DragonsClaw", "DA_SteadfastHeart"],
+            jinx_comp,
+            owned_augments=["DA_JeweledLotus_II"],
+        )
+        arm_by = {c["id"]: c for c in arm["choices"]}
+        self.assertEqual(arm_by["DA_InfinityEdge"]["fit_tag"], "暴击重叠")
+        self.assertEqual(arm_by["DA_JeweledGauntlet"]["fit_tag"], "暴击重叠")
+        self.assertNotIn(arm["best"]["id"], ("DA_InfinityEdge", "DA_JeweledGauntlet"))
+
+        # 3) Level 9 Low-HP pacing text should NOT tell an already-Level-9 player to give up pushing 9!
+        p9 = pacing_advice("6-3", 9, 10, "速9", "", hp=25)
+        self.assertIn("残血锁血(HP 25)", p9)
+        self.assertIn("9 级", p9)
+        self.assertNotIn("强冲 9", p9)
+
+        # 4) Anvil row integer-step gap interpolation recovers a missing interior slot (slots 0, 1, 3 -> 4 boxes!)
+        img = Image.new("RGB", (1920, 1080), (14, 18, 26))
+        draw = ImageDraw.Draw(img)
+        y0, sz, step = 870, 64, 230
+        for idx in (0, 1, 3):  # Intentionally omit slot 2 to simulate weak/occluded interior icon border
+            x0 = 580 + idx * step
+            draw.rectangle([x0, y0, x0 + sz, y0 + sz], fill=(40, 70, 110), outline=(220, 210, 180), width=3)
+        row = locate_anvil_icon_row(img)
+        self.assertEqual(len(row), 4)
+        xs = [box[0] for box, _ in row]
+        self.assertAlmostEqual(xs[2], 580 + 2 * step, delta=6)
+
+    def test_match12_pillar_combat_guard_and_gwen_salvage_slam_encouragement(self):
+        from tft_assistant.board_directions import BoardScanStabilizer
+        from tft_assistant.overlay_model import craftable_and_carousel, salvage_active_mode
+        from tft_assistant.qt_ui.app import QtApp
+        from tft_assistant.visual_attributes import is_consumable
+
+        # 1) DA_ScissorSalvager is classified as a consumable (like Reforger), not polluting completed-item counts
+        self.assertTrue(is_consumable("DA_ScissorSalvager"))
+
+        # 2) Away-board combat MUST NOT append opponent's unseen augment as a phantom 4th augment!
+        dummy = QtApp.__new__(QtApp)
+        dummy.owned_augments = ["DA_BodyguardTraining", "DA_RollingForDays", "DA_GlassCannon_Gold"]
+        dummy._pillar_confirm_votes = {}
+        dummy._user_removed_augments = set()
+        dummy._recent_modal_choices = set()
+        dummy._last_auto_aug_round = None
+        dummy.state = type("S", (), {"augments": list(dummy.owned_augments)})()
+        dummy._save_active_match_state = lambda: None
+        dummy.last_direction_sig = "sig"
+        # Simulate 3 frames of away-board combat seeing opponent's DA_19_RareCollection -> MUST BE IGNORED!
+        for _ in range(3):
+            dummy._sync_pillar_augments(["DA_19_RareCollection"], self.catalog, in_combat=True)
+        self.assertEqual(len(dummy.owned_augments), 3)
+        self.assertNotIn("DA_19_RareCollection", dummy.owned_augments)
+        # Even in prep, standard pillar auto-sync caps at 3 augments unless confirmed in _recent_modal_choices!
+        for _ in range(3):
+            dummy._sync_pillar_augments(["DA_19_RareCollection"], self.catalog, in_combat=False)
+        self.assertEqual(len(dummy.owned_augments), 3)
+
+        # 3) Gwen Scissors encounter & Salvage Bin encourage slamming at >=2 components & lift "防手滑" caution!
+        stab = BoardScanStabilizer()
+        s1 = stab.stabilize({"stage": "1-1", "gwen_salvage_encounter": True, "traits": []}, now_ts=1.0)
+        self.assertTrue(s1.get("gwen_salvage_encounter"))
+        s2 = stab.stabilize({"stage": "2-2", "gwen_salvage_encounter": False, "traits": []}, now_ts=30.0)
+        self.assertTrue(s2.get("gwen_salvage_encounter"))
+
+        self.assertEqual(salvage_active_mode({"stage": "2-5", "gwen_salvage_encounter": True}), "gwen_encounter")
+        self.assertIsNone(salvage_active_mode({"stage": "5-2", "gwen_salvage_encounter": True}))
+        self.assertEqual(salvage_active_mode({"stage": "5-2", "has_salvager": True}), "gwen_scissor")
+        self.assertEqual(salvage_active_mode({"stage": "5-2"}, owned_augments=["DA_SalvageBin"]), "salvage_bin")
+
+        recipes = (self.catalog.pack.get("academy") or {}).get("recipes") or self.catalog.pack.get("recipes", {})
+        def _mk(iid, nm):
+            return {"id": iid, "name": nm, "components": [{"id": c, "name": self.catalog.name(c)} for c in (recipes.get(iid) or ())]}
+        det = {
+            "id": "synthetic_gwen_slam",
+            "name": "测试格温打捞阵",
+            "pace_badge": "速9",
+            "gear": [
+                {"primary": True, "unit": {"id": "DA_Jinx19", "name": "金克丝"},
+                 "summary": [_mk("DA_InfinityEdge", "无尽之刃"), _mk("DA_GiantSlayer", "巨人杀手")]},
+                {"unit": {"id": "DA_Yorick19", "name": "约里克"},
+                 "summary": [_mk("DA_WarmogsArmor", "狂徒铠甲")]},
+            ],
+        }
+        # Only 2 components on bench (Vest + Cloak -> Gargoyle, not BiS): normally silent, with Gwen -> encourages slam!
+        scan_2parts = {
+            "stage": "2-2", "level": 4, "gold": 10, "hp": 100,
+            "gwen_salvage_encounter": True,
+            "inventory_components": {"DA_Component_ChainVest": 1, "DA_Component_NegatronCloak": 1},
+            "equipped_items": [], "inventory_items": [],
+        }
+        h_gwen = craftable_and_carousel(scan_2parts, det, self.catalog)
+        self.assertEqual(h_gwen.get("salvage_mode"), "gwen_encounter")
+        self.assertIn("格温打捞术", h_gwen.get("tempo_slam_line") or "")
+        self.assertIn("石像鬼石板甲", h_gwen.get("tempo_slam_line") or "")
+
+        # With Salvage Bin + scarce carry component (1 Sword + 1 Belt -> Sterak's/Warmog's check): "防手滑" is lifted!
+        det_caution = {
+            "id": "synthetic_gwen_caution",
+            "name": "测试解除防手滑",
+            "pace_badge": "速9",
+            "gear": [
+                {"primary": True, "unit": {"id": "DA_Jinx19", "name": "金克丝"},
+                 "summary": [_mk("DA_InfinityEdge", "无尽之刃")]},
+                {"unit": {"id": "DA_Yorick19", "name": "约里克"},
+                 "summary": [_mk("DA_SteraksGage", "斯特拉克的挑战护手")]},
+            ],
+        }
+        scan_caution = {
+            "stage": "2-5", "level": 5, "gold": 20, "hp": 92,
+            "gwen_salvage_encounter": True,
+            "inventory_components": {"DA_Component_BFSword": 1, "DA_Component_GiantsBelt": 1},
+            "equipped_items": [], "inventory_items": [],
+        }
+        h_norm = craftable_and_carousel({**scan_caution, "gwen_salvage_encounter": False}, det_caution, self.catalog)
+        self.assertIn("防手滑", h_norm.get("craft_caution_line") or "")
+        h_free = craftable_and_carousel(scan_caution, det_caution, self.catalog)
+        self.assertIsNone(h_free.get("craft_caution_line"))
+
+    def test_match13_bard_unique_filter_trait_ocr_and_2star_jax_direction_boost(self):
+        from tft_assistant.board_directions import recommend_directions
+        from tft_assistant.board_scanner import _parse_trait
+        from tft_assistant.overlay_model import pacing_advice
+        from tft_assistant.visual_attributes import is_consumable
+
+        # 1) Bard intrinsic passive icon must be filtered out as non-equipment
+        self.assertTrue(is_consumable("DA_Bard19_UniqueItem"))
+
+        # 2) _parse_trait cleans border artifacts, handles glued '12 经纪人', 1-char typos & count_hint
+        t1 = _parse_trait("」独立音乐人", 0.94, self.catalog)
+        self.assertEqual((t1["name"], t1["count"], t1["active"]), ("独立音乐人", 1, True))
+        t2 = _parse_trait("12 经纪人", 0.92, self.catalog)
+        self.assertEqual((t2["name"], t2["count"], t2["active"]), ("经纪人", 2, True))
+        t3 = _parse_trait("。离子火花", 0.99, self.catalog, count_hint=9)
+        self.assertEqual((t3["name"], t3["count"], t3["active"]), ("离子火花", 9, True))
+        t4 = _parse_trait("非王流", 0.93, self.catalog)
+        self.assertEqual((t4["name"], t4["count"]), ("非主流", 1))
+        t5 = _parse_trait("心之钢", 0.70, self.catalog)
+        self.assertEqual((t5["name"], t5["count"]), ("心之钢", 1))
+        t6 = _parse_trait("法师1", 0.78, self.catalog)
+        self.assertEqual((t6["name"], t6["count"]), ("法师", 1))
+
+        # 3) Holding natural 2★ Jax at Stage 2-1 immediately pushes 护卫·贾克斯 into Top 1-2!
+        scan_jax2 = {
+            "stage": "2-1", "level": 3, "gold": 11,
+            "traits": [
+                {"id": "DA_Guardian19", "name": "护卫", "count": 2, "active": True},
+                {"id": "DA_TrueDamage19", "name": "真实伤害", "count": 2, "active": False},
+                {"id": "DA_Juggernaut19", "name": "主宰", "count": 1, "active": False},
+                {"id": "DA_Prodigy19", "name": "天才", "count": 1, "active": False},
+                {"id": "DA_EDM19", "name": "电子舞曲", "count": 1, "active": False},
+                {"id": "DA_Swiftstriker19", "name": "迅击鼓手", "count": 1, "active": False},
+            ],
+            "unit_stars": {"DA_Jax19": 2},
+            "inventory_components": {
+                "DA_Component_GiantsBelt": 1,
+                "DA_Component_TearOfTheGoddess": 1,
+                "DA_Component_RecurveBow": 1,
+            },
+            "equipped_items": [], "inventory_items": [], "recap_units": [],
+            "shop_units": ["DA_Katarina19", "DA_Zoe19", "DA_Lillia19", "DA_Kayn19", "DA_Ziggs19"],
+        }
+        rec = recommend_directions(scan_jax2, self.catalog, source="metatft", goal="win", limit=3)
+        top_names = [c["name"] for c in rec["candidates"]]
+        self.assertEqual(top_names[0], "护卫 · 贾克斯")
+        self.assertTrue(any("二星主C 贾克斯" in r for r in rec["candidates"][0]["reasons"]))
+
+        # 4) Level 7 reroll pacing displays "7级慢D", not stale "6级慢D"
+        p7 = pacing_advice("4-6", 7, 36, "6级赌狗", "")
+        self.assertIn("7级慢D", p7)
+        self.assertNotIn("6级慢D", p7)
+
+        # 5) Match 14 regressions:
+        #    a) Dedicated count_hint ('3') overrides top-clipped digit ('2 迅击鼓手')
+        t_ov = _parse_trait("2 迅击鼓手", 0.85, self.catalog, count_hint=3)
+        self.assertEqual((t_ov["name"], t_ov["count"], t_ov["active"]), ("迅击鼓手", 3, True))
+        t_alias = _parse_trait("2爵十乐", 0.74, self.catalog, count_hint=2)
+        self.assertEqual((t_alias["name"], t_alias["count"], t_alias["active"]), ("爵士乐", 2, True))
+        t_he = _parse_trait("合泰", 0.86, self.catalog)
+        self.assertEqual((t_he["name"], t_he["count"]), ("合奏", 1))
+        #    b) Pillar _base_family strips 'Prismatic' so DA_CheatCodePrismatic replaces hover_at_close mistake
+        from tft_assistant.qt_ui.app import QtApp
+        dummy = QtApp.__new__(QtApp)
+        dummy.owned_augments = ["DA_KickStart"]
+        dummy._pillar_confirm_votes = {}
+        dummy._user_removed_augments = set()
+        dummy._recent_modal_choices = {"DA_CheatCode", "DA_KickStart", "DA_Expedition"}
+        dummy._last_auto_aug_round = {
+            "picked": "DA_KickStart",
+            "choices": ["DA_CheatCode", "DA_KickStart", "DA_Expedition"],
+            "via": "hover_at_close",
+        }
+        dummy.state = type("S", (), {"augments": ["DA_KickStart"]})()
+        dummy._save_active_match_state = lambda: None
+        dummy.last_direction_sig = "sig"
+        dummy._sync_pillar_augments(["DA_CheatCodePrismatic"], self.catalog, in_combat=False)
+        dummy._sync_pillar_augments(["DA_CheatCodePrismatic"], self.catalog, in_combat=False)
+        self.assertEqual(dummy.owned_augments, ["DA_CheatCodePrismatic"])
+        #    c) Partial 2-unit recap tick must NOT wipe an 8-unit board snapshot in BoardScanStabilizer
+        from tft_assistant.board_directions import BoardScanStabilizer
+        stab = BoardScanStabilizer()
+        full_recap = [{"id": u, "name": u, "stars": 2, "stars_known": True} for u in (
+            "DA_Kayle19", "DA_Yorick19", "DA_Mel19", "DA_Locke19", "DA_Galio19", "DA_Bard19", "DA_Swain19", "DA_Olaf19"
+        )]
+        stab.stabilize({"stage": "5-1", "in_combat": False, "recap_units": full_recap, "traits": []}, now_ts=10.0)
+        stab.stabilize({"stage": "5-2", "in_combat": False, "recap_units": full_recap[:2], "traits": []}, now_ts=20.0)
+        self.assertEqual(len(stab._match_recap_units), 8)
+
+    def test_stage1_to_3_inactive_2of3_level_gating_and_bought_bench_units(self):
+        from tft_assistant.board_directions import recommend_directions
+        from tft_assistant.overlay_model import _infer_board_ids
+        from tft_assistant.s19_mechanics import infer_board_units_from_traits
+
+        # 1) Grey inactive 3+ breakpoint trait (2/3 True Damage parsed as count=1) relaxes 1 -> 2 and recovers 3/3!
+        m13_2_1_traits = [
+            {"id": "DA_Bodyguard19", "name": "护卫", "count": 2, "active": True},
+            {"id": "DA_TrueDamage19", "name": "真实伤害", "count": 1, "active": False},
+            {"id": "DA_Juggernaut19", "name": "主宰", "count": 1, "active": False},
+            {"id": "DA_Prodigy19", "name": "天才", "count": 1, "active": False},
+            {"id": "DA_EDM19", "name": "电子舞曲", "count": 1, "active": False},
+            {"id": "DA_Swiftstriker19", "name": "迅击鼓手", "count": 1, "active": False},
+        ]
+        res_2_1 = infer_board_units_from_traits(m13_2_1_traits, level=3)
+        self.assertEqual(res_2_1["mode"], "inactive_2of3")
+        self.assertEqual(res_2_1["certain"], {"DA_Ekko19", "DA_Kennen19", "DA_Jax19"})
+
+        # 2) Lv5 with full 9-row rail ('2+' overflow) must NOT hallucinate ununlocked Kobuko or unbought 4-cost Yorick/Locke!
+        kayle_comp = next(c for c in self.catalog.pack.get("comps", []) if "凯尔" in c.get("name", "") and "迅击" in c.get("name", ""))
+        kayle_pref = list(kayle_comp.get("units") or [])
+        m14_2_5_traits = [
+            {"id": "DA_Swiftstriker19", "name": "迅击鼓手", "count": 2, "active": True},
+            {"id": "DA_Frontman19", "name": "主唱", "count": 2, "active": True},
+            {"id": "DA_Heartsteel19", "name": "心之钢", "count": 1, "active": True},
+            {"id": "DA_Juggernaut19", "name": "主宰", "count": 1, "active": False},
+            {"id": "DA_Arcanist19", "name": "法师", "count": 1, "active": False},
+            {"id": "DA_Jazz19", "name": "爵士乐", "count": 1, "active": False},
+            {"id": "DA_GlitterBomb19", "name": "高能流行", "count": 1, "active": False},
+            {"id": "DA_Pentakill19", "name": "五杀乐队", "count": 1, "active": False},
+            {"id": "DA_Collab19", "name": "合奏", "count": 1, "active": False},
+        ]
+        res_2_5 = infer_board_units_from_traits(
+            m14_2_5_traits,
+            level=5,
+            preferred_units=kayle_pref,
+            bought_units={"DA_Bard19", "DA_Olaf19", "DA_Ziggs19", "DA_Renekton19"},
+        )
+        self.assertNotIn("DA_Kobuko19", res_2_5["inferred"])
+        self.assertNotIn("DA_Yorick19", res_2_5["inferred"])
+        self.assertNotIn("DA_Locke19", res_2_5["inferred"])
+        self.assertTrue({"DA_Ziggs19", "DA_Bard19", "DA_Olaf19", "DA_Renekton19"}.issubset(res_2_5["inferred"]))
+
+        # 3) Lv6 full 9-row rail prefers low-cost real board (6/6) over unbought 4-cost Yorick/Locke exact hallucinations!
+        m14_3_3_traits = [
+            {"id": "DA_Jazz19", "name": "爵士乐", "count": 2, "active": True},
+            {"id": "DA_Swiftstriker19", "name": "迅击鼓手", "count": 2, "active": True},
+            {"id": "DA_Frontman19", "name": "主唱", "count": 2, "active": True},
+            {"id": "DA_Juggernaut19", "name": "主宰", "count": 2, "active": True},
+            {"id": "DA_Heartsteel19", "name": "心之钢", "count": 1, "active": True},
+            {"id": "DA_Illbeats19", "name": "大触打击乐", "count": 1, "active": False},
+            {"id": "DA_Pentakill19", "name": "五杀乐队", "count": 1, "active": False},
+            {"id": "DA_DemonVision19", "name": "摇滚恶魔", "count": 1, "active": False},
+            {"id": "DA_IonicSpark19", "name": "离子火花", "count": 1, "active": False},
+        ]
+        res_3_3 = infer_board_units_from_traits(m14_3_3_traits, level=6, preferred_units=kayle_pref)
+        self.assertEqual(
+            res_3_3["certain"],
+            {"DA_Galio19", "DA_Yunara19", "DA_Bard19", "DA_Sett19", "DA_Braum19", "DA_Olaf19"},
+        )
+
+        # 4) Stages 1-3 bought bench copies light up locked overlay portraits and boost direction scoring,
+        #    while Stage 4+ reverts strictly to on-board units so sold early units do not linger.
+        jax_comp = next(c for c in self.catalog.pack.get("comps", []) if "贾克斯" in c.get("name", "") and "护卫" in c.get("name", ""))
+        scan_s2 = {
+            "stage": "2-3", "level": 4, "gold": 12,
+            "traits": m13_2_1_traits,
+            "match_bought_counts": {"DA_Jax19": 2, "DA_Lillia19": 1, "DA_Nasus19": 1},
+            "equipped_items": [], "inventory_items": [], "inventory_components": {}, "recap_units": [],
+            "shop_units": [],
+        }
+        payload_s2 = build_overlay_payload(
+            scan_s2,
+            self.catalog,
+            target_comp=jax_comp["id"],
+            source="metatft",
+        )
+        owned_s2 = {u["id"] for u in payload_s2["roster"] if u.get("owned")}
+        self.assertIn("DA_Jax19", owned_s2)
+        self.assertIn("DA_Lillia19", owned_s2)
+        self.assertIn("DA_Nasus19", owned_s2)
+
+        scan_s4 = dict(scan_s2, stage="4-2", level=7)
+        payload_s4 = build_overlay_payload(
+            scan_s4,
+            self.catalog,
+            target_comp=jax_comp["id"],
+            source="metatft",
+        )
+        owned_s4 = {u["id"] for u in payload_s4["roster"] if u.get("owned")}
+        self.assertNotIn("DA_Lillia19", owned_s4)
+
+        # 5) _track_match_shop_purchases records first buy into match_bought_counts while keeping stars_changed=False
+        dummy = QtApp.__new__(QtApp)
+        dummy.match_bought_counts = {}
+        dummy.external_unit_copies = {}
+        dummy.inferred_unit_stars = {}
+        dummy._prev_match_shop = None
+        dummy._prev_match_upgrade_slots = [False] * 5
+        dummy._match_counted_slots = {}
+        self.assertFalse(dummy._track_match_shop_purchases(["DA_Jax19", "DA_Kennen19", "DA_Lillia19", "DA_Sett19", "DA_Olaf19"]))
+        self.assertFalse(dummy._track_match_shop_purchases([None, "DA_Kennen19", "DA_Lillia19", "DA_Sett19", "DA_Olaf19"]))
+        self.assertEqual(dummy.match_bought_counts.get("DA_Jax19"), 1)
+        # Bought bench units also feed into Stage 2 direction scoring via recommend_directions
+        rec = recommend_directions(scan_s2, self.catalog, source="metatft", goal="win", limit=5)
+        self.assertTrue(any("贾克斯" in c["name"] for c in rec["candidates"]))
+
+    def test_deep_audit_5_fixes_hwnd_deferred_overflow_nodes_tooltip_level_and_shop_ocr(self):
+        from tft_assistant.board_directions import BoardScanStabilizer
+        from tft_assistant.board_scanner import _resolve_shop_champion
+        from tft_assistant.s19_mechanics import infer_board_units_from_traits
+
+        # 1) Shop OCR trailing digits & unique 1-char CJK substitution fallback
+        self.assertEqual(self.catalog.name(_resolve_shop_champion("莉莉娅6", self.catalog)), "莉莉娅")
+        self.assertEqual(self.catalog.name(_resolve_shop_champion("雷克顿95", self.catalog)), "雷克顿")
+        self.assertEqual(self.catalog.name(_resolve_shop_champion("玛尔孔哈", self.catalog)), "玛尔扎哈")
+        self.assertEqual(self.catalog.name(_resolve_shop_champion("贾壳斯", self.catalog)), "贾克斯")
+
+        # 2) Match 12 3-7 Lv7 9-row + '2+' overflow no longer aborts at 2500 nodes
+        m12_3_7_traits = [
+            {"id": "DA_Juggernaut19", "name": "主宰", "count": 4, "active": True},
+            {"id": "DA_IonicSpark19", "name": "离子火花", "count": 4, "active": True},
+            {"id": "DA_Frontman19", "name": "主唱", "count": 2, "active": True},
+            {"id": "DA_Arcanist19", "name": "法师", "count": 2, "active": True},
+            {"id": "DA_Illbeats19", "name": "大触打击乐", "count": 1, "active": False},
+            {"id": "DA_Swiftstriker19", "name": "迅击鼓手", "count": 1, "active": False},
+            {"id": "DA_Hitmaker19", "name": "音乐制作人", "count": 1, "active": False},
+            {"id": "DA_Collab19", "name": "合奏", "count": 1, "active": False},
+        ]
+        res_m12 = infer_board_units_from_traits(m12_3_7_traits, level=7)
+        self.assertEqual(res_m12["mode"], "overflow")
+        self.assertGreater(res_m12["solutions"], 0)
+        self.assertTrue({"DA_Jinx19", "DA_Annie19", "DA_Braum19"}.issubset(res_m12["certain"]))
+
+        # 3) BoardScanStabilizer: monotonic level prevents Lv5 -> Lv1 popup drop,
+        #    and item-hover tooltip occluding bottom grey traits preserves all 9 traits.
+        stab = BoardScanStabilizer()
+        full_traits = [
+            {"id": "DA_Frontman19", "name": "主唱", "count": 3, "active": True},
+            {"id": "DA_Pentakill19", "name": "五杀乐队", "count": 3, "active": True},
+            {"id": "DA_Jazz19", "name": "爵士乐", "count": 2, "active": True},
+            {"id": "DA_Swiftstriker19", "name": "迅击鼓手", "count": 2, "active": True},
+            {"id": "DA_Juggernaut19", "name": "主宰", "count": 2, "active": True},
+            {"id": "DA_Heartsteel19", "name": "心之钢", "count": 1, "active": False},
+            {"id": "DA_DemonVision19", "name": "摇滚恶魔", "count": 1, "active": False},
+            {"id": "DA_OceanSong19", "name": "海之歌", "count": 1, "active": False},
+            {"id": "DA_Collab19", "name": "合奏", "count": 1, "active": False},
+        ]
+        s1 = stab.stabilize({"stage": "4-1", "level": 7, "gold": 50, "hp": 70, "traits": full_traits}, now_ts=10.0)
+        self.assertEqual(s1["level"], 7)
+        self.assertEqual(len(s1["traits"]), 9)
+        # Next frame: popup occludes level -> 1 and item-hover tooltip covers bottom 4 grey traits
+        s2 = stab.stabilize({"stage": "4-1", "level": 1, "gold": 50, "hp": 70, "traits": full_traits[:5]}, now_ts=15.0)
+        self.assertEqual(s2["level"], 7)
+        self.assertEqual(len(s2["traits"]), 9)
+
+        # 4) _handle_game_window_change defers reset instead of wiping mid-match state immediately
+        dummy = QtApp.__new__(QtApp)
+        dummy._last_game_hwnd = 1001
+        dummy._pending_new_hwnd = False
+        dummy.overlay_prefs = {"auto_new_match": True}
+        dummy.state = type("S", (), {"target_comp": "some_comp"})()
+        dummy.owned_augments = ["DA_CheatCodePrismatic"]
+        dummy.last_board_scan = {"stage": "3-1", "level": 5}
+        dummy._match_peak_stage = (3, 1)
+        resets = []
+        dummy._reset_match_progress = lambda reason="": resets.append(reason)
+        dummy._handle_game_window_change(2002)
+        self.assertEqual(resets, [])
+        self.assertTrue(dummy._pending_new_hwnd)
+        self.assertEqual(dummy._last_game_hwnd, 2002)
+
+    def test_match15_kda_star_count_ap_ad_artifact_guard_remover_dedup_and_phantom_recap(self):
+        from tft_assistant.artifacts import compare_artifact_choices
+        from tft_assistant.board_directions import BoardScanStabilizer
+        from tft_assistant.overlay_model import _infer_board_ids
+        from tft_assistant.s19_mechanics import infer_board_units_from_traits
+
+        # 1) S19 K/DA counts total star levels (a single 3★ Kai'Sa lights up '3 K/DA' for 3★/5★).
+        m15_kda3_traits = [
+            {"id": "DA_Illbeats19", "name": "大触打击乐", "count": 3, "active": True},
+            {"id": "DA_Trickshot19", "name": "花式射手", "count": 3, "active": True},
+            {"id": "DA_DemonVision19", "name": "摇滚恶魔", "count": 3, "active": True},
+            {"id": "DA_KDA19", "name": "K/DA", "count": 3, "active": True},
+            {"id": "DA_Frontman19", "name": "主唱", "count": 2, "active": True},
+            {"id": "DA_Juggernaut19", "name": "主宰", "count": 2, "active": True},
+            {"id": "DA_Arcanist19", "name": "法师", "count": 1, "active": False},
+            {"id": "DA_Pentakill19", "name": "五杀乐队", "count": 1, "active": False},
+            {"id": "DA_Collab19", "name": "合奏", "count": 1, "active": False},
+        ]
+        res_kda = infer_board_units_from_traits(m15_kda3_traits, level=7)
+        self.assertEqual(res_kda["mode"], "kda_star")
+        self.assertEqual(
+            res_kda["certain"],
+            {"DA_Braum19", "DA_Kaisa19", "DA_Olaf19", "DA_Vayne19", "DA_Illaoi19", "DA_Draven19", "DA_Swain19"},
+        )
+
+        # 2) AP-scaling Eternal Pact must NOT be pushed as #1 core item for pure AD carry Draven!
+        draven = next(c for c in self.catalog.pack["comps"] if "德莱文" in c.get("name", "") and "花式" in c.get("name", ""))
+        arm_res = compare_artifact_choices(
+            self.catalog,
+            ["DA_Artifact_HorizonFocus", "DA_Artifact_AegisOfDusk", "DA_Artifact_EternalPact", "DA_Artifact_ForbiddenIdol"],
+            target_comp=draven["id"],
+            scan={"equipped_items": ["DA_WarmogsArmor", "DA_InfinityEdge", "DA_GuinsoosRageblade"]},
+        )
+        ep = next(ch for ch in arm_res["choices"] if ch["id"] == "DA_Artifact_EternalPact")
+        dusk = next(ch for ch in arm_res["choices"] if ch["id"] == "DA_Artifact_AegisOfDusk")
+        self.assertNotEqual(ep.get("holder_id"), "DA_Draven19")
+        self.assertGreater(dusk["score"], ep["score"])
+        self.assertEqual(ep.get("fit_tag"), "与阵偏离")
+
+        # 3) Magnetic Remover / selling a unit moves completed item to bench -> must NOT stay duplicated in equipped_items
+        stab = BoardScanStabilizer()
+        stab.stabilize({"stage": "6-4", "level": 7, "equipped_items": ["DA_Deathblade", "DA_InfinityEdge"], "inventory_items": [], "traits": []}, now_ts=10.0)
+        s_rem = stab.stabilize({"stage": "6-5", "level": 7, "equipped_items": [], "inventory_items": ["DA_Deathblade", "DA_InfinityEdge"], "traits": []}, now_ts=15.0)
+        self.assertEqual(s_rem.get("equipped_items"), [])
+        s_re = stab.stabilize({"stage": "6-5", "level": 8, "equipped_items": ["DA_Deathblade", "DA_InfinityEdge"], "inventory_items": [], "traits": []}, now_ts=20.0)
+        self.assertEqual(s_re.get("equipped_items").count("DA_Deathblade"), 1)
+
+        # 4) Phantom recap unit (e.g. pinned-detail Aurora with trait Renegade absent from left rail) filtered on exact solve
+        scan_phantom = {
+            "stage": "2-5", "level": 5,
+            "traits": [
+                {"id": "DA_IonicSpark19", "name": "离子火花", "count": 3, "active": True},
+                {"id": "DA_Frontman19", "name": "主唱", "count": 2, "active": True},
+                {"id": "DA_Arcanist19", "name": "法师", "count": 2, "active": True},
+                {"id": "DA_Mosher19", "name": "舞者", "count": 2, "active": True},
+                {"id": "DA_Heartsteel19", "name": "心之钢", "count": 1, "active": True},
+                {"id": "DA_Juggernaut19", "name": "主宰", "count": 1, "active": False},
+                {"id": "DA_Collab19", "name": "合奏", "count": 1, "active": False},
+                {"id": "DA_DemonVision19", "name": "摇滚恶魔", "count": 1, "active": False},
+            ],
+            "recap_units": [
+                {"id": "DA_Aurora19", "name": "阿萝拉", "stars": None, "stars_known": False},
+                {"id": "DA_Elise19", "name": "伊莉丝", "stars": None, "stars_known": False},
+            ],
+        }
+        inferred_clean = _infer_board_ids(scan_phantom)
+        self.assertNotIn("DA_Aurora19", inferred_clean)
+        self.assertEqual(inferred_clean, {"DA_Elise19", "DA_Annie19", "DA_Briar19", "DA_Kayn19", "DA_Swain19"})
+
+        # 5) Match 16 polish: 5-choice completed armory badge displays '成装五选一',
+        #    and direct Augment -> Radiant Armory transition (prev_real_count == 0 -> CJK item labels) triggers scan!
+        scan_c5 = {
+            "stage": "6-1", "level": 7, "gold": 12,
+            "traits": [], "equipped_items": [], "inventory_items": [], "inventory_components": {},
+            "recap_units": [], "shop_units": [None] * 5,
+            "armory_kind": "completed",
+            "armory_choices": ["DA_Evenshroud", "DA_BlueBuff", "DA_AdaptiveHelm", "DA_RedBuff", "DA_Quicksilver"],
+        }
+        pl_c5 = build_overlay_payload(scan_c5, self.catalog, target_comp=draven["id"], source="metatft")
+        self.assertIn("成装五选一", pl_c5.get("hud_badge") or "")
+
+    def test_v131_augment_duplicator_forbids3star_hp_risk_random_craft_and_equipped_deduction(self):
+        qiya = next(c for c in self.catalog.pack["comps"] if "奇亚娜" in c.get("name", "") and "非主流" in c.get("name", ""))
+        jinx = next(c for c in self.catalog.pack["comps"] if "金克丝" in c.get("name", "") and "离子火花" in c.get("name", ""))
+
+        # 1) Match 16 4-2: HeroicGrabBag++ (2 duplicators + 14g) decisively beats Staffsmith for Qiyana reroll!
+        scan16 = {
+            "stage": "4-2", "level": 6, "gold": 49, "hp": 62,
+            "traits": [],
+            "equipped_items": [
+                "DA_EdgeOfNight", "DA_Radiant_HandOfJustice", "DA_Deathblade",
+                "DA_GargoyleStoneplate", "DA_SpiritVisage", "DA_Evenshroud",
+            ],
+            "inventory_items": [], "inventory_components": {}, "recap_units": [], "shop_units": [],
+        }
+        r1 = compare_augments(
+            self.catalog,
+            ["DA_PlotArmor", "DA_Staffsmith", "DA_HeroicGrabBagPlusPlus"],
+            stage="4-2",
+            target=qiya["id"],
+            scan=scan16,
+            owned_augments=["DA_Renegade19_HighRolling", "DA_RadiantRelic"],
+        )
+        by_id1 = {c["id"]: c for c in r1["choices"]}
+        self.assertEqual(r1["best"]["id"], "DA_HeroicGrabBagPlusPlus")
+        self.assertGreater(by_id1["DA_HeroicGrabBagPlusPlus"]["score"], by_id1["DA_Staffsmith"]["score"] + 0.5)
+        self.assertEqual(by_id1["DA_HeroicGrabBagPlusPlus"].get("fit_tag"), "极配阵容")
+
+        # 2) DA_DuplicatorDeal (forbids 3-star) is heavily penalized for reroll comps and boosted for Fast 9!
+        r_rr = compare_augments(self.catalog, ["DA_DuplicatorDeal", "DA_HeroicGrabBagPlusPlus"], stage="4-2", target=qiya["id"])
+        dd_rr = next(c for c in r_rr["choices"] if c["id"] == "DA_DuplicatorDeal")
+        self.assertEqual(dd_rr.get("fit_tag"), "与阵不搭")
+        self.assertTrue(any("3 星" in msg or "3星" in msg for msg in dd_rr.get("reasons") or ()))
+
+        r_f9 = compare_augments(self.catalog, ["DA_DuplicatorDeal", "DA_HeroicGrabBagPlusPlus"], stage="4-2", target=jinx["id"])
+        dd_f9 = next(c for c in r_f9["choices"] if c["id"] == "DA_DuplicatorDeal")
+        self.assertEqual(dd_f9.get("fit_tag"), "极配阵容")
+        self.assertGreater(dd_f9["score"], dd_rr["score"] + 1.5)
+
+        # 3) Low HP (HP=22): CursedCrown (2x player damage) is warned/penalized, while instant 16-reroll CommerceCore shines!
+        r_low = compare_augments(
+            self.catalog,
+            ["DA_CursedCrown", "DA_CommerceCore", "DA_PlotArmor"],
+            stage="4-2",
+            target=qiya["id"],
+            scan=dict(scan16, hp=22),
+        )
+        by_low = {c["id"]: c for c in r_low["choices"]}
+        self.assertEqual(by_low["DA_CursedCrown"].get("fit_tag"), "与阵不搭")
+        self.assertGreater(by_low["DA_CommerceCore"]["score"], by_low["DA_CursedCrown"]["score"] + 2.0)
+
+        # 4) Untagged duo combat augment backfilled with 'combat', and Crown team-size detected on DA_Royalties
+        self.assertIn("combat", _analyze_augment(self.catalog, "DA_19_HundredPercentChanceOfSlay")["tags"])
+        self.assertTrue(_analyze_augment(self.catalog, "DA_Royalties")["is_team_size"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -832,7 +832,7 @@ class QtAdviceOverlay(QWidget):
                  on_exit_augment=None, on_reset_initial=None, on_refresh=None,
                  on_toggle_owned_item=None, on_adjust_stage1_bought=None,
                  on_switch_auto_augment=None, on_dismiss_pending_aug=None,
-                 on_add_augment=None):
+                 on_add_augment=None, on_toggle_unit_star=None):
         super().__init__(
             None,
             Qt.WindowType.FramelessWindowHint
@@ -856,6 +856,7 @@ class QtAdviceOverlay(QWidget):
         self.on_exit_augment = on_exit_augment
         self.on_reset_initial = on_reset_initial
         self.on_refresh = on_refresh
+        self.on_toggle_unit_star = on_toggle_unit_star
         self.on_toggle_owned_item = on_toggle_owned_item
         self.on_adjust_stage1_bought = on_adjust_stage1_bought
         self.on_switch_auto_augment = on_switch_auto_augment
@@ -1388,11 +1389,19 @@ class QtAdviceOverlay(QWidget):
                 owned = bool(unit.get("owned"))
                 # Only dim unowned roster portraits during preparation phase, never during combat.
                 dim = has_board and (not in_combat) and not owned and not in_shop
+                uid_cur = unit.get("id")
+                is_three = bool(unit.get("is_three_star"))
+                click_cb = (
+                    (lambda u=uid_cur, t=is_three: self.on_toggle_unit_star(u, t))
+                    if (self.on_toggle_unit_star and uid_cur) else None
+                )
                 grid.addWidget(
                     ChampionPortrait(
                         unit, self.icon_cache, size=40,
-                        is_star=bool(unit.get("is_three_star")),
+                        is_star=is_three,
+                        stars=int(unit.get("stars") or 0),
                         owned=owned, in_shop=in_shop, dim=dim, show_name=True,
+                        on_click=click_cb,
                     ),
                     r, c, Qt.AlignmentFlag.AlignCenter,
                 )
@@ -1532,7 +1541,16 @@ class QtAdviceOverlay(QWidget):
             fs_color = "#FF9B8A" if fit_tone == "warn" else (SUCCESS_HEX if fit_tone == "good" else GOLD_BRIGHT_HEX)
             fs.setStyleSheet(f"color: {fs_color}; font-size: 10px; font-weight: 600;")
             cl.addWidget(fs)
-        if item.get("unlocks"):
+        if item.get("recommended_comps_line"):
+            rc = QLabel(item["recommended_comps_line"])
+            rc.setWordWrap(True)
+            rc.setStyleSheet(
+                "background: rgba(92, 200, 255, 0.13); color: #9CE0FF; "
+                "border: 1px solid rgba(92, 200, 255, 0.36); border-radius: 6px; "
+                "padding: 2px 6px; font-size: 10px; font-weight: 700;"
+            )
+            cl.addWidget(rc)
+        if item.get("unlocks") and not item.get("recommended_comps_line"):
             ul = QLabel(item["unlocks"])
             ul.setStyleSheet(f"color: {WARN_HEX}; font-size: 10px; font-weight: 700;")
             cl.addWidget(ul)

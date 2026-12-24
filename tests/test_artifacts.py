@@ -269,6 +269,59 @@ class ArtifactIntegrationTests(unittest.TestCase):
         finally:
             ov.close_overlay()
 
+    def test_eternal_pact_void_gauntlet_cappa_juice_profiles_and_lightshield_synergy(self):
+        tbl = artifact_stats_table(self.catalog)
+        # 1) Eternal Pact is a backline AP/support tether item (NEVER a tank item for Kobuko!)
+        ep = tbl["DA_Artifact_EternalPact"]
+        self.assertEqual(ep["role"], "carry_ap")
+        self.assertNotIn("DA_Kobuko19", ep["champions"])
+        # 2) Void Gauntlet is a high-HP tank item (stores max HP and explodes on death)
+        vg = tbl["DA_Artifact_VoidGauntlet"]
+        self.assertEqual(vg["role"], "tank")
+        self.assertIn("DA_Kobuko19", vg["champions"])
+        # 3) Cappa Juice scales both AD & AP (flex)
+        self.assertEqual(tbl["DA_Artifact_CappaJuice"]["role"], "flex")
+
+        # 4) Exact Match-10 4-2 scenario: locked GlitterBomb Kobuko holding Gargoyle + Warmogs
+        #    -> LightshieldCrest must NOT emit contradictory "同定位【石像鬼石板甲】已做出" conflict,
+        #       and Eternal Pact must recommend AP carry (NOT 主坦 可酷伯)!
+        kobuko_cid = next(
+            (c["id"] for c in self.mt.entries() if "可酷伯" in str(c.get("name") or "")),
+            None,
+        )
+        if kobuko_cid:
+            det = self.mt.details(kobuko_cid)
+            ep_rec = recommend_artifact_for_comp(
+                self.catalog, "DA_Artifact_EternalPact", det,
+                held_items=["DA_GargoyleStoneplate", "DA_WarmogsArmor"],
+            )
+            self.assertNotEqual(ep_rec.get("holder_id"), "DA_Kobuko19")
+            self.assertNotEqual(ep_rec.get("holder_role"), "主坦")
+
+            ls_rec = recommend_artifact_for_comp(
+                self.catalog, "DA_Artifact_LightshieldCrest", det,
+                held_items=["DA_GargoyleStoneplate", "DA_WarmogsArmor"],
+            )
+            self.assertIn("石像鬼石板甲", ls_rec.get("synergy_note") or "")
+            self.assertNotIn("同定位", ls_rec.get("conflict_note") or "")
+
+            cmp_42 = compare_artifact_choices(
+                self.catalog,
+                [
+                    "DA_Artifact_LightshieldCrest",
+                    "DA_Artifact_Mittens",
+                    "DA_Artifact_EternalPact",
+                    "DA_Artifact_NavoriFlickerblade",
+                ],
+                target_comp=kobuko_cid,
+                scan={"equipped_items": ["DA_GargoyleStoneplate", "DA_WarmogsArmor"]},
+            )
+            top2_ids = {r["id"] for r in (cmp_42.get("choices") or [])[:2]}
+            self.assertEqual(top2_ids, {"DA_Artifact_LightshieldCrest", "DA_Artifact_EternalPact"})
+            by_id = {r["id"]: r for r in (cmp_42.get("choices") or [])}
+            self.assertEqual(by_id["DA_Artifact_LightshieldCrest"].get("holder_name"), "可酷伯")
+            self.assertNotEqual(by_id["DA_Artifact_EternalPact"].get("holder_name"), "可酷伯")
+
 
 if __name__ == "__main__":
     unittest.main()

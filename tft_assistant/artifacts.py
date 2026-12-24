@@ -54,10 +54,19 @@ _ARTIFACT_SYNERGY_RULES: dict[str, list[tuple[tuple[str, ...], str]]] = {
         (("DA_GuinsoosRageblade", "DA_TitansResolve", "DA_KrakensFury"), "攻速附伤叠加全能吸血拉满"),
     ],
     "DA_Artifact_TheIndomitable": [
-        (("DA_WarmogsArmor", "DA_SpiritVisage", "DA_GargoyleStoneplate"), "单顶坦度与回血质变"),
+        (("DA_WarmogsArmor", "DA_SpiritVisage", "DA_GargoyleStoneplate"), "拉人免控单顶坦度与回血质变"),
     ],
     "DA_Artifact_EternalPact": [
-        (("DA_WarmogsArmor", "DA_SpiritVisage", "DA_GargoyleStoneplate"), "超长前排抗伤时间"),
+        (("DA_RabadonsDeathcap", "DA_JeweledGauntlet", "DA_ArchangelsStaff", "DA_WarmogsArmor"), "高法强给主坦厚盾并靠主坦施法极速回蓝"),
+    ],
+    "DA_Artifact_VoidGauntlet": [
+        (("DA_WarmogsArmor", "DA_SpiritVisage", "DA_SteraksGage", "DA_GargoyleStoneplate"), "高血量存满伤害阵亡大范围法伤自爆"),
+    ],
+    "DA_Artifact_AegisOfDawn": [
+        (("DA_Artifact_AegisOfDusk", "DA_BrambleVest", "DA_GargoyleStoneplate"), "高护甲偷甲回血，配黄昏圣盾频率翻倍"),
+    ],
+    "DA_Artifact_AegisOfDusk": [
+        (("DA_Artifact_AegisOfDawn", "DA_DragonsClaw", "DA_GargoyleStoneplate"), "高魔抗偷魔抗打法伤，配黎明圣盾频率翻倍"),
     ],
     "DA_Artifact_DeathsDefiance": [
         (("DA_TitansResolve", "DA_SteraksGage", "DA_GuinsoosRageblade"), "近战战士残局容错拉满"),
@@ -217,11 +226,11 @@ ARTIFACT_PROFILES: dict[str, dict] = {
         "tip": "兼顾高攻速、附带魔伤与全能吸血，高攻速近战或混伤主C（莫德凯撒/凯尔/泽丽/永恩）极好用。",
     },
     "DA_Artifact_EternalPact": {
-        "role": "tank",
-        "tag": "高血量坦度与持续续航",
-        "replaces": ["DA_WarmogsArmor", "DA_SpiritVisage", "DA_SteadfastHeart", "DA_SunfireCape"],
-        "champions": ["DA_DrMundo19", "DA_Zac19", "DA_Garen19", "DA_Yorick19", "DA_Rakan19", "DA_Braum19"],
-        "tip": "适合高生命值前排主坦（蒙多/扎克/盖伦/约里克），大幅拉长前排抗伤时间。",
+        "role": "carry_ap",
+        "tag": "后排法核绑定主坦联动回蓝套盾",
+        "replaces": ["DA_SpearOfShojin", "DA_BlueBuff", "DA_ArchangelsStaff", "DA_RabadonsDeathcap"],
+        "champions": ["DA_Seraphine19_Indie", "DA_Mel19", "DA_19_Ahri", "DA_Malzahar19", "DA_Teemo19", "DA_Syndra19", "DA_Lulu19"],
+        "tip": "前后排联动法系神器：务必给后排法核/辅助佩戴来绑定己方最高血量主坦（如可酷伯/蒙多），千万别给主坦自己穿；主坦施法狂回蓝、每6秒按法强给主坦套厚盾，主坦阵亡后爆发收割。",
     },
     "DA_Artifact_InfinityForce": {
         "role": "flex",
@@ -239,10 +248,10 @@ ARTIFACT_PROFILES: dict[str, dict] = {
     },
     "DA_Artifact_TheIndomitable": {
         "role": "tank",
-        "tag": "高额免伤与受击回血主坦",
+        "tag": "免控拉人+15%最大生命单顶主坦",
         "replaces": ["DA_SteadfastHeart", "DA_SpiritVisage", "DA_WarmogsArmor", "DA_GargoyleStoneplate"],
-        "champions": ["DA_Yorick19", "DA_Garen19", "DA_Thresh19", "DA_DrMundo19", "DA_Zac19", "DA_Nunu19"],
-        "tip": "顶级单顶主坦装，让主坦在集火下极难倒下，约里克/盖伦/锤石/蒙多拿到直接质变。",
+        "champions": ["DA_Yorick19", "DA_Garen19", "DA_Kobuko19", "DA_Thresh19", "DA_DrMundo19", "DA_Zac19"],
+        "tip": "大幅降移速换取全程免控、+15%最大生命并将目标拉入近战，给单顶主坦（约里克/可酷伯/盖伦/蒙多）极强。",
     },
     "DA_Artifact_HellfireHatchet": {
         "role": "carry_melee",
@@ -309,17 +318,17 @@ ARTIFACT_PROFILES: dict[str, dict] = {
     },
     "DA_Artifact_AegisOfDawn": {
         "role": "tank",
-        "tag": "高护甲与团队护盾抗物理",
+        "tag": "高频偷护甲按护甲回血主坦",
         "replaces": ["DA_BrambleVest", "DA_GargoyleStoneplate", "DA_ProtectorsVow", "DA_SunfireCape"],
-        "champions": ["DA_Leona19", "DA_Yorick19", "DA_Garen19", "DA_Thresh19", "DA_Rell19", "DA_Braum19"],
-        "tip": "扎实主坦抗物理装，直接给阵容主坦替代反甲/板甲即可。",
+        "champions": ["DA_Leona19", "DA_Yorick19", "DA_Garen19", "DA_Kobuko19", "DA_Thresh19", "DA_Braum19"],
+        "tip": "每2.5秒偷取1格内敌人护甲并按自身护甲回血，与黄昏圣盾同穿频率翻倍；直接给主坦替代反甲/板甲。",
     },
     "DA_Artifact_CappaJuice": {
-        "role": "carry_ap",
-        "tag": "高法强爆发与功能增益",
-        "replaces": ["DA_RabadonsDeathcap", "DA_JeweledGauntlet", "DA_ArchangelsStaff"],
-        "champions": ["DA_Mel19", "DA_19_Ahri", "DA_Taliyah19", "DA_Gwen19", "DA_Vladimir19", "DA_MissFortune19"],
-        "tip": "给纯法系技能主C替代帽子/法爆，梅尔/阿狸/塔莉垭/格温均可直接佩戴。",
+        "role": "flex",
+        "tag": "参与击杀叠帽子永久加双攻",
+        "replaces": ["DA_RabadonsDeathcap", "DA_Deathblade", "DA_GiantSlayer", "DA_JeweledGauntlet"],
+        "champions": ["DA_Mel19", "DA_19_Ahri", "DA_Jinx19", "DA_Mordekaiser19", "DA_Gwen19", "DA_Draven19"],
+        "tip": "每次参与击杀戴一顶帽子永久 +1% 物攻与 +1% 法强（阵亡掉 20%），物理/法系主C通用，越早拿滚雪球越猛。",
     },
     "DA_Artifact_SeekersArmguard": {
         "role": "carry_ap",
@@ -343,11 +352,11 @@ ARTIFACT_PROFILES: dict[str, dict] = {
         "tip": "高蓝耗大招流主C核爆神器：开局连甩两三个大招直接清屏，梅尔/塔莉垭/厄运小姐/娑娜质变。",
     },
     "DA_Artifact_VoidGauntlet": {
-        "role": "carry_ap",
-        "tag": "法系暴击穿透输出装",
-        "replaces": ["DA_JeweledGauntlet", "DA_VoidStaff", "DA_RabadonsDeathcap", "DA_HandOfJustice"],
-        "champions": ["DA_Mel19", "DA_19_Ahri", "DA_Taliyah19", "DA_Gwen19", "DA_Syndra19", "DA_Aurora19"],
-        "tip": "直接替代法爆/法穿给法系主C，解放暴击装备格。",
+        "role": "tank",
+        "tag": "前排储存最大生命阵亡大范围自爆",
+        "replaces": ["DA_WarmogsArmor", "DA_SpiritVisage", "DA_SteadfastHeart", "DA_SunfireCape"],
+        "champions": ["DA_Kobuko19", "DA_DrMundo19", "DA_Zac19", "DA_Garen19", "DA_Yorick19", "DA_Braum19"],
+        "tip": "高血量前排坦克神器：开局与每秒持续储存最大生命值，阵亡时对4格内敌人平分等额法伤；务必给高血主坦（可酷伯/蒙多/扎克/盖伦），配狂徒/振奋收益爆炸。",
     },
     "DA_Artifact_SilvermereDawn": {
         "role": "carry_melee",
@@ -358,10 +367,10 @@ ARTIFACT_PROFILES: dict[str, dict] = {
     },
     "DA_Artifact_AegisOfDusk": {
         "role": "tank",
-        "tag": "高魔抗减双抗功能主坦装",
+        "tag": "高频偷魔抗按魔抗打法伤主坦",
         "replaces": ["DA_DragonsClaw", "DA_Evenshroud", "DA_IonicSpark", "DA_GargoyleStoneplate"],
-        "champions": ["DA_Yorick19", "DA_Leona19", "DA_Thresh19", "DA_Zac19", "DA_KSante19", "DA_Garen19"],
-        "tip": "扎实前排魔抗功能坦装，面对多法系局直接给主坦替代龙牙/离子火花。",
+        "champions": ["DA_Yorick19", "DA_Leona19", "DA_Kobuko19", "DA_Thresh19", "DA_Zac19", "DA_Garen19"],
+        "tip": "每2.5秒偷取1格内敌人魔抗并按自身魔抗造成法伤，与黎明圣盾同穿频率翻倍；多法系局给主坦替代龙牙/离子火花。",
     },
     "DA_Artifact_LudensTempest": {
         "role": "carry_ap",
@@ -538,6 +547,7 @@ def recommend_artifact_for_comp(
             "id": artifact_id,
             "name": catalog.name(artifact_id) if catalog else str(artifact_id),
             "tier": "B", "avg": 4.35, "top4": 0.52, "win": 0.13,
+            "tag": "", "tip": "", "champions": [],
             "fit_delta": 0.0, "fit_tag": None, "fit_tone": None,
             "holder_id": None, "holder_name": None, "holder_role": None,
             "replaces_id": None, "replaces_name": None,
@@ -551,12 +561,14 @@ def recommend_artifact_for_comp(
 
     # Held-item golden synergy check (works both locked and unlocked!)
     synergy_note = None
+    synergy_partner_ids: set[str] = set()
     for syn_ids, syn_desc in _ARTIFACT_SYNERGY_RULES.get(artifact_id, ()):
-        hit_syn = next((sid for sid in syn_ids if sid in held_set), None)
-        if hit_syn:
-            syn_nm = catalog.name(hit_syn) if catalog else hit_syn
-            synergy_note = f"配已有【{syn_nm}】：{syn_desc}"
-            break
+        synergy_partner_ids.update(syn_ids)
+        if synergy_note is None:
+            hit_syn = next((sid for sid in syn_ids if sid in held_set), None)
+            if hit_syn:
+                syn_nm = catalog.name(hit_syn) if catalog else hit_syn
+                synergy_note = f"配已有【{syn_nm}】：{syn_desc}"
 
     # Held-item functional conflict / overlap check
     conflict_note = None
@@ -617,15 +629,35 @@ def recommend_artifact_for_comp(
     best_rep_already_built = False
     best_sig = False
 
+    _PURE_AD_CORE_ITEMS = frozenset({
+        "DA_Deathblade", "DA_InfinityEdge", "DA_LastWhisper", "DA_KrakenSlayer",
+        "DA_Bloodthirster", "DA_RunaansHurricane", "DA_SteraksGage", "DA_TitansResolve",
+    })
+    _PURE_AP_CORE_ITEMS = frozenset({
+        "DA_RabadonsDeathcap", "DA_ArchangelsStaff", "DA_JeweledGauntlet",
+        "DA_Morellonomicon", "DA_VoidStaff", "DA_NashorsTooth", "DA_HextechGunblade",
+        "DA_AdaptiveHelm",
+    })
+
     for sl in slots:
         uid = sl["unit_id"]
         is_primary = sl["role"] in ("主C", "主坦")
         is_carry = sl["role"] in ("主C", "副C")
         is_tank = sl["role"] in ("主坦", "副坦")
+        slot_items = set(sl["item_ids"] or ())
+        ad_cnt = sum(1 for iid in slot_items if iid in _PURE_AD_CORE_ITEMS)
+        ap_cnt = sum(1 for iid in slot_items if iid in _PURE_AP_CORE_ITEMS)
+        is_pure_ad_carry = is_carry and ad_cnt >= 1 and ap_cnt == 0
+        is_pure_ap_carry = is_carry and ap_cnt >= 1 and ad_cnt == 0
         role_match = (
             role == "flex"
             or (role == "tank" and is_tank)
-            or (role != "tank" and is_carry)
+            or (
+                role != "tank"
+                and is_carry
+                and not (role == "carry_ap" and is_pure_ad_carry)
+                and not (role == "carry_ad" and is_pure_ap_carry)
+            )
         )
         sig_hit = uid in sig_champs
         matched_reps = [iid for iid in info["replaces"] if iid in sl["item_ids"]]
@@ -633,7 +665,10 @@ def recommend_artifact_for_comp(
         unbuilt_rep = next((iid for iid in matched_reps if iid not in held_set), None)
         rep_hit = unbuilt_rep or (matched_reps[0] if matched_reps else None)
         rep_unbuilt = bool(unbuilt_rep)
-        rep_already_built = bool(matched_reps and not unbuilt_rep and held_set)
+        # If the already-built item is actually a golden synergy partner (e.g. LightshieldCrest + Gargoyle),
+        # wearing both together is a strong combo rather than an overlapping conflict!
+        rep_is_synergy_combo = bool(rep_hit and not unbuilt_rep and rep_hit in synergy_partner_ids)
+        rep_already_built = bool(matched_reps and not unbuilt_rep and held_set and not rep_is_synergy_combo)
 
         d = 0.0
         if sig_hit:
@@ -707,16 +742,17 @@ def recommend_artifact_for_comp(
         advice_parts.append(f"⚠️ {conflict_note}")
     advice_line = "  |  ".join(advice_parts) if advice_parts else None
 
+    is_mismatch = best_delta < 0.15 and not (best_sig and best_slot["role"] in ("主C", "主坦"))
     return {
         **base_out,
         "fit_delta": round(best_delta, 2),
         "fit_tag": fit_tag,
         "fit_tone": fit_tone,
-        "holder_id": best_slot["unit_id"],
-        "holder_name": best_slot["unit_name"],
-        "holder_role": best_slot["role"],
-        "replaces_id": best_rep,
-        "replaces_name": rep_name,
+        "holder_id": None if is_mismatch else best_slot["unit_id"],
+        "holder_name": None if is_mismatch else best_slot["unit_name"],
+        "holder_role": None if is_mismatch else best_slot["role"],
+        "replaces_id": None if is_mismatch else best_rep,
+        "replaces_name": None if is_mismatch else rep_name,
         "synergy_note": synergy_note,
         "conflict_note": conflict_note,
         "advice_line": advice_line,
@@ -799,6 +835,10 @@ def compare_artifact_choices(
     }
 
 
+_JEWELED_LOTUS_AUG_IDS = frozenset({"DA_JeweledLotus_I", "DA_JeweledLotus_II"})
+_SPELL_CRIT_ITEMS = frozenset({"DA_JeweledGauntlet", "DA_InfinityEdge"})
+
+
 def _evaluate_standard_or_radiant_option(
     catalog,
     item_id: str,
@@ -808,6 +848,7 @@ def _evaluate_standard_or_radiant_option(
     held_items: list[str],
     strict_rules: dict,
     meta_usage: dict[str, int],
+    has_lotus: bool = False,
 ) -> dict:
     """Score one Radiant (5-choice) or Completed Item Anvil (4-choice) option."""
     base_id = base_item_id(item_id)
@@ -844,7 +885,15 @@ def _evaluate_standard_or_radiant_option(
         if ov:
             util_overlap_nm = (catalog.name(ov) if catalog else ov, lbl)
 
-    if comp_details:
+    # Jeweled Lotus I/II already grants team-wide spell crit -> IE / JG overlap heavily and should not be recommended!
+    lotus_overlap = bool(has_lotus and base_id in _SPELL_CRIT_ITEMS)
+
+    if lotus_overlap:
+        fit_delta = -0.95 if is_radiant else -1.35
+        fit_tag, fit_tone = "暴击重叠", "warn"
+        summary = f"已有珠光莲花（技能已可暴击），【{base_name}】核心特效重叠，建议改拿纯面板/前排装"
+        advice_line = "⚠️ 已选珠光莲花：技能自带暴击，法爆/无尽收益大幅稀释"
+    elif comp_details:
         slots = _comp_role_slots(comp_details, catalog)
         best_match = None
         for sl in slots:
@@ -938,6 +987,8 @@ def _evaluate_component_anvil(
     choice_ids: list[str],
     comp_details: dict | None,
     scan: dict | None,
+    *,
+    owned_augments: list[str] | None = None,
 ) -> list[dict]:
     """Rank Component Anvil 4-choice options using bench pairing & locked-comp deficits."""
     from collections import Counter
@@ -949,7 +1000,7 @@ def _evaluate_component_anvil(
     missing_by_role: list[tuple[str, str, str, list[str]]] = []
     part_deficit = Counter()
     if comp_details and catalog:
-        hints = craftable_and_carousel(scan or {}, comp_details, catalog)
+        hints = craftable_and_carousel(scan or {}, comp_details, catalog, owned_augments=owned_augments)
         for m in (hints.get("missing_items") or ()):
             iid = m.get("id")
             rec = recipes.get(iid) or []
@@ -1051,6 +1102,7 @@ def compare_armory_choices(
     *,
     source: str = "metatft",
     scan: dict | None = None,
+    owned_augments: list[str] | None = None,
 ) -> dict:
     """Unified recommender for all 4 armory modals: artifact, radiant, completed, component."""
     kind = str(armory_kind or "artifact")
@@ -1059,9 +1111,11 @@ def compare_armory_choices(
 
     comp_details = _resolve_target_comp_details(catalog, target_comp, source=source)
     held_items = _collect_held_base_items(scan)
+    aug_pool = list(owned_augments or ()) + list((scan or {}).get("owned_augments") or ())
+    has_lotus = any(str(a) in _JEWELED_LOTUS_AUG_IDS for a in aug_pool if a)
 
     if kind == "component":
-        ranked = _evaluate_component_anvil(catalog, choice_ids, comp_details, scan)
+        ranked = _evaluate_component_anvil(catalog, choice_ids, comp_details, scan, owned_augments=aug_pool)
         best = ranked[0] if ranked else None
         return {
             "armory_kind": "component",
@@ -1093,6 +1147,7 @@ def compare_armory_choices(
             held_items=held_items,
             strict_rules=_STRICT_SLOT_RULES,
             meta_usage=meta_usage,
+            has_lotus=has_lotus,
         )
         row["slot"] = slot_idx
         ranked.append(row)

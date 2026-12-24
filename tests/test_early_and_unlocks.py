@@ -42,6 +42,38 @@ class EarlyTransitionAndUnlockTests(unittest.TestCase):
                     self.assertEqual(len(idxs), len(set(idxs)), f"{label}:{cid} duplicate hex in {key}")
                     self.assertTrue(all(0 <= i < 28 for i in idxs))
 
+    def test_mid_board_always_fields_seraphine_and_stage3_final_low_cost_cores(self):
+        c_mech = self.mech.get("champions") or {}
+        for label, lib in (("metatft", self.mt), ("academy", self.ac)):
+            for cid in lib.comps:
+                det = lib.details(cid)
+                eb = resolve_early_board(det, self.catalog)
+                final_ids = [u["id"] for u in (det.get("units") or []) if u.get("id")]
+                star_ids = [u["id"] for u in (det.get("three_star_targets") or []) if u.get("id")]
+                mid_ids = [u["id"] for u in (eb.get("mid_units") or []) if u.get("id")]
+                # Any comp containing Seraphine must field her in the Stage 3 (Level 6) mid-game board
+                if "DA_Seraphine19_Indie" in final_ids:
+                    self.assertIn(
+                        "DA_Seraphine19_Indie",
+                        mid_ids,
+                        f"{label}:{cid} ({det.get('name')}) missing Seraphine in mid_units: {mid_ids}",
+                    )
+                # Every 1-3 cost Stage-3-available 3-star target must appear in mid_units (up to 6-slot capacity)
+                eligible_stars = [
+                    sid for sid in star_ids
+                    if int((c_mech.get(sid) or {}).get("cost") or 1) <= 3
+                    and not (((c_mech.get(sid) or {}).get("unlock") or {}).get("level_required") or 0) >= 7
+                    and not (sid == "DA_Tibbers19" and "DA_Annie19" not in final_ids)
+                    and not (sid == "DA_Kobuko19" and "DA_Ziggs19" not in final_ids)
+                ]
+                if len(eligible_stars) <= 6:
+                    for sid in eligible_stars:
+                        self.assertIn(
+                            sid,
+                            mid_ids,
+                            f"{label}:{cid} ({det.get('name')}) missing 3-star core {sid} in mid_units: {mid_ids}",
+                        )
+
     def test_unlock_hints_cover_non_seraphine_s19_unlocks(self):
         # Test a board containing Evelynn (no level gate), Kayle (Lv7), and Alistar (Lv7)
         units = [{"id": "DA_Evelynn19"}, {"id": "DA_Kayle19"}, {"id": "DA_Alistar19"}, {"id": "DA_Olaf19"}]

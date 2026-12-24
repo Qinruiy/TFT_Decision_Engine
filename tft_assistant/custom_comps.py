@@ -12,10 +12,11 @@ CUSTOM_PROVIDER = "我的阵容"
 PACE_CHOICES = ("5级赌狗", "6级赌狗", "7级赌狗", "速8", "速9", "灵活运营")
 
 
-def load_custom_comps(path=CUSTOM_COMPS_PATH, *, season=None) -> list[dict]:
+def load_custom_comps(path=None, *, season=None) -> list[dict]:
     """Load persisted custom compositions, optionally filtered to the active season."""
+    target = Path(CUSTOM_COMPS_PATH if path is None else path)
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return []
     rows = raw.get("comps") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
@@ -30,10 +31,11 @@ def load_custom_comps(path=CUSTOM_COMPS_PATH, *, season=None) -> list[dict]:
     return result
 
 
-def save_custom_comps(comps: list[dict], path=CUSTOM_COMPS_PATH) -> list[dict]:
+def save_custom_comps(comps: list[dict], path=None) -> list[dict]:
     clean = [dict(c) for c in (comps or []) if isinstance(c, dict) and c.get("id")]
+    target = Path(CUSTOM_COMPS_PATH if path is None else path)
     try:
-        atomic_json(Path(path), {"schema": 1, "comps": clean})
+        atomic_json(target, {"schema": 1, "comps": clean})
     except OSError:
         pass
     return clean
@@ -163,7 +165,7 @@ def normalize_custom_comp(raw: dict, catalog=None) -> dict:
     }
 
 
-def upsert_custom_comp(raw: dict, catalog=None, path=CUSTOM_COMPS_PATH) -> dict:
+def upsert_custom_comp(raw: dict, catalog=None, path=None) -> dict:
     entry = normalize_custom_comp(raw, catalog=catalog)
     existing = load_custom_comps(path=path)
     replaced = False
@@ -178,7 +180,7 @@ def upsert_custom_comp(raw: dict, catalog=None, path=CUSTOM_COMPS_PATH) -> dict:
     return entry
 
 
-def delete_custom_comp(comp_id: str, path=CUSTOM_COMPS_PATH) -> bool:
+def delete_custom_comp(comp_id: str, path=None) -> bool:
     cid = str(comp_id or "")
     existing = load_custom_comps(path=path)
     kept = [row for row in existing if str(row.get("id")) != cid]

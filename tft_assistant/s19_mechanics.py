@@ -14,6 +14,8 @@ BUNDLED_MECHANICS_PATH = ASSETS / "s19_mechanics.json"
 SMEECH_ID = "DA_Smeech19"
 SONA_ID = "DA_Sona19"
 COLLAB_TRAIT_ID = "DA_Collab19"
+KDA_TRAIT_ID = "DA_KDA19"
+STAR_COUNTED_TRAIT_IDS = frozenset({KDA_TRAIT_ID})
 
 _CACHE: dict[str, dict[str, Any]] = {}
 
@@ -746,4 +748,475 @@ def build_comp_tactical_tips(
         tips.append("史密奇解锁：9级凑满9非单人羁绊（单人专属不计数）下回合必刷，点「机制」可一键算最低成本补牌。")
 
     return tips[:max_tips]
+
+
+_SERAPHINE_EVOLVED_TRAITS: dict[str, str] = {
+    "DA_Seraphine19_IndieTrait": "DA_Seraphine19_Indie",
+    "DA_Seraphine19_RisingStarTrait": "DA_Seraphine19_Indie",
+    "DA_Seraphine19_SuperstarTrait": "DA_Seraphine19_Indie",
+}
+
+
+def _deduct_emblem_traits(
+    obs: dict[str, int],
+    equipped_items: list[str] | set[str] | tuple[str, ...] | None,
+    traits_meta: dict[str, Any],
+) -> None:
+    """Subtract known held/equipped trait emblems from left-rail trait counts."""
+    if not equipped_items:
+        return
+    # Map normalized trait stems (e.g. 'glitterbomb', 'kda', 'truedamage', 'arcanist') -> tid
+    stem_to_tid: list[tuple[str, str]] = []
+    for tid in traits_meta:
+        stem = tid
+        if stem.startswith("DA_"):
+            stem = stem[3:]
+        if stem.endswith("19"):
+            stem = stem[:-2]
+        low = stem.replace("_", "").lower()
+        if len(low) >= 3:
+            stem_to_tid.append((low, tid))
+    stem_to_tid.sort(key=lambda pair: -len(pair[0]))
+
+    for iid in equipped_items:
+        s = str(iid or "")
+        if "emblem" not in s.lower():
+            continue
+        compact = s.replace("_", "").lower()
+        for stem, tid in stem_to_tid:
+            if stem in compact and obs.get(tid, 0) > 0:
+                obs[tid] -= 1
+                if obs[tid] <= 0:
+                    del obs[tid]
+                break
+
+
+def infer_board_units_from_traits(
+    scan_traits: list[dict[str, Any]] | dict[str, int] | None,
+    *,
+    level: int | None = None,
+    seed_units: set[str] | list[str] | None = None,
+    preferred_units: set[str] | list[str] | None = None,
+    bought_units: set[str] | list[str] | None = None,
+    unlocked_units: set[str] | list[str] | None = None,
+    equipped_items: list[str] | set[str] | None = None,
+    mechanics: dict[str, Any] | None = None,
+    max_solutions: int = 32,
+    max_nodes: int = 2500,
+) -> dict[str, Any]:
+    """Infer on-board S19 champions purely from left-rail trait counts via exact constraint backtracking.
+
+    Across all 94 S19 champions, 90 (95.7%) have unique trait signatures. Given left-rail trait counts:
+      - ``certain``: intersection of all exact trait-satisfying boards (near-100% precision, zero prior needed).
+      - ``inferred``: ``certain`` plus units in the best exact solution that belong to ``preferred_units``,
+        ``bought_units``, or ``seed_units`` (achieves ~98.5% recall and ~100% precision without Damage Recap).
+    Automatically handles:
+      - Seraphine evolved unique traits (独立音乐人 / 明日新星 / 超级巨星)
+      - Grey inactive 3+ breakpoint traits whose real count can be 2/3 or 2/4 (e.g. 2/3 True Damage in Stage 2-1)
+      - Level-appropriate cost & unlock gating (prevents Lv5 boards from hallucinating Lv7-unlocked 4/5-cost units)
+      - Left-rail page-1 overflow (``1+``/``2+`` hiding inactive 1-count non-unique traits)
+      - Dynamic ``DA_Collab19`` (合奏) and held/equipped trait emblems
+    """
+    mech = mechanics or load_s19_mechanics()
+    traits_meta: dict[str, Any] = mech.get("traits") or {}
+    champs_meta: dict[str, Any] = mech.get("champions") or {}
+    if not scan_traits or not champs_meta:
+        return {"certain": set(), "inferred": set(), "solutions": 0, "mode": "empty"}
+
+    raw_obs: dict[str, int] = {}
+    inactive_expandable: list[str] = []
+    forced: set[str] = set()
+    visible_trait_rows = 0
+    if isinstance(scan_traits, dict):
+        items_iter = ((tid, int(cnt or 0), None) for tid, cnt in scan_traits.items())
+    else:
+        items_iter = (
+            (str(t.get("id") or ""), max(1, int(t.get("count") or 0)), t.get("active"))
+            for t in scan_traits
+            if isinstance(t, dict) and t.get("id")
+        )
+
+    for tid, cnt, active_flag in items_iter:
+        if not tid or cnt <= 0:
+            continue
+        visible_trait_rows += 1
+        if tid == COLLAB_TRAIT_ID:
+            continue
+        if tid in _SERAPHINE_EVOLVED_TRAITS:
+            forced.add(_SERAPHINE_EVOLVED_TRAITS[tid])
+            continue
+        if tid in traits_meta:
+            raw_obs[tid] = max(raw_obs.get(tid, 0), cnt)
+            tmeta_i = traits_meta.get(tid) or {}
+            min_u = int(tmeta_i.get("min_units") or 2)
+            # Grey inactive 3+ breakpoint traits (e.g. 2/3 True Damage / Pentakill / Ionic) have no left
+            # count box and default to count=1; remember them so we can relax 1 -> 2 when exact count=1 has 0 solutions.
+            if active_flag is False and cnt == 1 and min_u >= 3 and not tmeta_i.get("is_unique"):
+                if tid not in inactive_expandable:
+                    inactive_expandable.append(tid)
+
+    if not raw_obs and not forced:
+        return {"certain": set(), "inferred": set(), "solutions": 0, "mode": "empty"}
+
+    obs = dict(raw_obs)
+    _deduct_emblem_traits(obs, equipped_items, traits_meta)
+
+    # Deduct forced unique-trait units (e.g. Seraphine)
+    for uid in list(forced):
+        for t in (champs_meta.get(uid, {}).get("traits") or ()):
+            if t in obs:
+                obs[t] -= 1
+                if obs[t] <= 0:
+                    del obs[t]
+
+    # Always deduce any 1-unit unique trait directly so even fallback paths never lose unique champs
+    for tid in list(obs.keys()):
+        tmeta = traits_meta.get(tid) or {}
+        if tmeta.get("is_unique"):
+            holders = [
+                cid for cid, info in champs_meta.items()
+                if tid in (info.get("traits") or ())
+            ]
+            if len(holders) == 1 and obs.get(tid, 0) == 1:
+                uid = holders[0]
+                if uid not in forced:
+                    forced.add(uid)
+                    for tt in (champs_meta[uid].get("traits") or ()):
+                        if tt in obs:
+                            obs[tt] -= 1
+                            if obs[tt] <= 0:
+                                del obs[tt]
+
+    pref_set = {u for u in (preferred_units or ()) if u in champs_meta}
+    seed_set = {u for u in (seed_units or ()) if u in champs_meta}
+    bought_set = {u for u in (bought_units or ()) if u in champs_meta}
+    unlocked_set = {u for u in (unlocked_units or ()) if u in champs_meta}
+    prior_set = pref_set | seed_set | bought_set
+    # Allow +1 slack above level for Tactician's Crown / New Recruit
+    pop_limit = (int(level) + 1) if isinstance(level, int) and level > 0 else None
+
+    def _allowed_at_level(cid: str, info: dict[str, Any]) -> bool:
+        if cid in seed_set or cid in bought_set or cid in unlocked_set:
+            return True
+        if not isinstance(level, int) or level <= 0:
+            return True
+        cost = int(info.get("cost") or 1)
+        ulk = info.get("unlock")
+        if isinstance(ulk, dict) and ulk:
+            req_lv = ulk.get("level_required")
+            if isinstance(req_lv, int) and req_lv > level:
+                return False
+            # Conditional unlock units (e.g. Kobuko, Kayle) cannot appear out of thin air in early game
+            # unless observed in shop/recap/unlocked_set; fallback relaxes this if no standard board fits.
+            if level <= 6:
+                return False
+        # Lv1-4 have 0% 4-cost shop odds; Lv5 has only 2% 4-cost odds (if bought/rolled, bought_set allows it).
+        if level <= 5 and cost >= 4:
+            return False
+        if level <= 6 and cost >= 5:
+            return False
+        return True
+
+    def _run_dfs(
+        target_obs: dict[str, int],
+        *,
+        allow_hidden_inactive: bool,
+        enforce_level_gate: bool = True,
+        sol_limit: int | None = None,
+        node_limit: int | None = None,
+    ) -> tuple[list[frozenset[str]], bool]:
+        cands: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+        for cid, info in champs_meta.items():
+            if cid in forced:
+                continue
+            if enforce_level_gate and not _allowed_at_level(cid, info):
+                continue
+            ct = [t for t in (info.get("traits") or ()) if t in traits_meta and t != COLLAB_TRAIT_ID]
+            if not ct:
+                continue
+            vis = [t for t in ct if t in target_obs]
+            hid = [t for t in ct if t not in raw_obs]
+            if not vis:
+                continue
+            if hid:
+                if not allow_hidden_inactive:
+                    continue
+                # Unique (1/1) traits always sort near the top of the rail and never overflow off page 1.
+                if any(
+                    (traits_meta[t].get("is_unique") or int(traits_meta[t].get("min_units") or 2) <= 1)
+                    for t in hid
+                ):
+                    continue
+            cands.append((cid, tuple(vis), tuple(hid)))
+
+        solutions: list[frozenset[str]] = []
+        nodes = 0
+        aborted = False
+        effective_sol_limit = int(sol_limit or max_solutions)
+        effective_node_limit = int(node_limit or max_nodes)
+        early_lv = isinstance(level, int) and 0 < level <= 6
+
+        def dfs(
+            rem: dict[str, int],
+            chosen: set[str],
+            hid_counts: dict[str, int],
+            cand_list: list[tuple[str, tuple[str, ...], tuple[str, ...]]],
+        ) -> None:
+            nonlocal nodes, aborted
+            if len(solutions) >= effective_sol_limit or nodes >= effective_node_limit:
+                if nodes >= effective_node_limit:
+                    aborted = True
+                return
+            nodes += 1
+            if not rem:
+                if pop_limit is None or len(chosen) <= pop_limit:
+                    solutions.append(frozenset(chosen))
+                return
+            if pop_limit is not None and len(chosen) >= pop_limit:
+                return
+
+            valid = [
+                (cid, vis, hid) for cid, vis, hid in cand_list
+                if all(rem.get(t, 0) > 0 for t in vis)
+                and (
+                    not hid
+                    or all(hid_counts.get(t, 0) + 1 < int(traits_meta[t].get("min_units") or 2) for t in hid)
+                )
+            ]
+            best_t = None
+            best_h = None
+            for t, need in rem.items():
+                h = [c for c in valid if t in c[1]]
+                if len(h) < need:
+                    return
+                if best_h is None or (len(h), -need) < (len(best_h), -rem[best_t]):
+                    best_t = t
+                    best_h = h
+            if best_t is None or best_h is None:
+                return
+            need = rem[best_t]
+            if early_lv:
+                ordered = sorted(
+                    best_h,
+                    key=lambda x: (
+                        0 if x[0] in bought_set else (1 if x[0] in seed_set else 2),
+                        1 if (int((champs_meta.get(x[0]) or {}).get("cost") or 1) >= 4 and x[0] not in (bought_set | seed_set)) else 0,
+                        int((champs_meta.get(x[0]) or {}).get("cost") or 1),
+                        0 if x[0] in pref_set else 1,
+                        len(x[2]),
+                        x[0],
+                    ),
+                )
+            else:
+                ordered = sorted(
+                    best_h,
+                    key=lambda x: (
+                        0 if x[0] in bought_set else (1 if x[0] in prior_set else 2),
+                        len(x[2]),
+                        int((champs_meta.get(x[0]) or {}).get("cost") or 1),
+                        x[0],
+                    ),
+                )
+            for comb in combinations(ordered, need):
+                new_rem = dict(rem)
+                new_chosen = set(chosen)
+                new_hid = dict(hid_counts) if allow_hidden_inactive else hid_counts
+                ok = True
+                for cid, vis, hid in comb:
+                    new_chosen.add(cid)
+                    for tt in vis:
+                        if new_rem.get(tt, 0) <= 0:
+                            ok = False
+                            break
+                        new_rem[tt] -= 1
+                        if new_rem[tt] == 0:
+                            del new_rem[tt]
+                    if not ok:
+                        break
+                    if allow_hidden_inactive and hid:
+                        for ht in hid:
+                            new_hid[ht] = new_hid.get(ht, 0) + 1
+                            if new_hid[ht] >= int(traits_meta[ht].get("min_units") or 2):
+                                ok = False
+                                break
+                        if not ok:
+                            break
+                if not ok:
+                    continue
+                next_cands = [c for c in valid if c[0] not in new_chosen]
+                dfs(new_rem, new_chosen, new_hid, next_cands)
+
+        dfs(dict(target_obs), set(forced), {}, cands)
+        return solutions, aborted
+
+    mode = "exact"
+    solutions, _ = _run_dfs(obs, allow_hidden_inactive=False, enforce_level_gate=True)
+
+    # S19 K/DA counts total star levels across K/DA units (e.g. a single 3★ Kai'Sa shows '3 K/DA' for 3★/5★).
+    # When strict unit-count == K/DA count yields 0 boards, try valid distinct-unit counts ceil(stars/3)..stars-1.
+    def _try_kda_star_relax(*, allow_hidden: bool, enforce_gate: bool, n_lim: int | None = None) -> list[frozenset[str]]:
+        kda_cnt = obs.get(KDA_TRAIT_ID, 0)
+        if kda_cnt < 2:
+            return []
+        min_units = max(1, (kda_cnt + 2) // 3)
+        for u_cnt in range(min_units, kda_cnt):
+            obs_kda = dict(obs)
+            obs_kda[KDA_TRAIT_ID] = u_cnt
+            sols_k, _ = _run_dfs(
+                obs_kda,
+                allow_hidden_inactive=allow_hidden,
+                enforce_level_gate=enforce_gate,
+                sol_limit=max(max_solutions, 64) if allow_hidden else max_solutions,
+                node_limit=n_lim,
+            )
+            if sols_k:
+                return sols_k
+        return []
+
+    if not solutions and obs.get(KDA_TRAIT_ID, 0) >= 2:
+        kda_sols = _try_kda_star_relax(allow_hidden=False, enforce_gate=True)
+        if kda_sols:
+            solutions = kda_sols
+            mode = "kda_star"
+
+    # Relax grey inactive 3+ breakpoint traits (e.g. 2/3 True Damage / Pentakill / Ionic) from 1 -> 2
+    # when strict count=1 yields 0 valid boards!
+    if not solutions and inactive_expandable:
+        exp_tids = [t for t in inactive_expandable if t in obs]
+        for tid in exp_tids:
+            obs_try = dict(obs)
+            obs_try[tid] = obs_try[tid] + 1
+            sols_try, _ = _run_dfs(obs_try, allow_hidden_inactive=False, enforce_level_gate=True)
+            if sols_try:
+                solutions.extend(sols_try)
+                mode = "inactive_2of3"
+                if len(solutions) >= max_solutions:
+                    break
+        if not solutions and len(exp_tids) >= 2:
+            for t1, t2 in combinations(exp_tids[:5], 2):
+                obs_try = dict(obs)
+                obs_try[t1] = obs_try[t1] + 1
+                obs_try[t2] = obs_try[t2] + 1
+                sols_try, _ = _run_dfs(obs_try, allow_hidden_inactive=False, enforce_level_gate=True)
+                if sols_try:
+                    solutions.extend(sols_try)
+                    mode = "inactive_2of3"
+                    if len(solutions) >= max_solutions:
+                        break
+
+    # When left rail is full (9 visible rows -> '1+'/'2+' page-1 overflow likely!) or >=5 traits with 0 exact boards
+    # (e.g. combat VFX hid 1-2 bottom grey traits), solve allowing inactive 1-count non-unique traits to sit off-page.
+    overflow_node_cap = max(max_nodes, 15000)
+    rail_is_full = visible_trait_rows >= 9
+    early_all_high_cost = bool(
+        solutions
+        and rail_is_full
+        and isinstance(level, int)
+        and 0 < level <= 6
+        and all(
+            any(
+                int((champs_meta.get(u) or {}).get("cost") or 1) >= 4 and u not in (bought_set | seed_set)
+                for u in s
+            )
+            for s in solutions
+        )
+    )
+    if (not solutions and (visible_trait_rows >= 5 or (len(raw_obs) + len(forced)) >= 5)) or early_all_high_cost:
+        ov_sols, _ = _run_dfs(
+            obs,
+            allow_hidden_inactive=True,
+            enforce_level_gate=True,
+            sol_limit=max(max_solutions, 64),
+            node_limit=overflow_node_cap,
+        )
+        if not ov_sols and obs.get(KDA_TRAIT_ID, 0) >= 2:
+            ov_sols = _try_kda_star_relax(allow_hidden=True, enforce_gate=True, n_lim=overflow_node_cap)
+        if ov_sols:
+            # Prefer pure low-cost overflow boards at Lv<=6 over unbought 4-cost exact hallucinations
+            low_ov = [
+                s for s in ov_sols
+                if not any(
+                    int((champs_meta.get(u) or {}).get("cost") or 1) >= 4 and u not in (bought_set | seed_set)
+                    for u in s
+                )
+            ]
+            if early_all_high_cost and low_ov:
+                solutions = low_ov
+                mode = "overflow"
+            elif not solutions:
+                solutions = ov_sols
+                mode = "overflow"
+
+    # Safety fallback: if level gating blocked a genuine carousel/orb 4-5 cost unit, re-run without level gate.
+    if not solutions and isinstance(level, int) and level > 0:
+        solutions, _ = _run_dfs(obs, allow_hidden_inactive=False, enforce_level_gate=False)
+        if not solutions and obs.get(KDA_TRAIT_ID, 0) >= 2:
+            kda_sols = _try_kda_star_relax(allow_hidden=False, enforce_gate=False)
+            if kda_sols:
+                solutions = kda_sols
+                mode = "kda_star"
+        if not solutions and (visible_trait_rows >= 5 or (len(raw_obs) + len(forced)) >= 5):
+            mode = "overflow"
+            solutions, _ = _run_dfs(
+                obs,
+                allow_hidden_inactive=True,
+                enforce_level_gate=False,
+                sol_limit=max(max_solutions, 64),
+                node_limit=overflow_node_cap,
+            )
+            if not solutions and obs.get(KDA_TRAIT_ID, 0) >= 2:
+                solutions = _try_kda_star_relax(allow_hidden=True, enforce_gate=False, n_lim=overflow_node_cap)
+
+    if not solutions:
+        # Graceful fallback: never hallucinate; keep forced unique-trait champs + trait-consistent seed units.
+        consistent_seeds = {
+            u for u in seed_set
+            if any(t in raw_obs for t in (champs_meta[u].get("traits") or ()))
+        }
+        return {
+            "certain": set(forced),
+            "inferred": set(forced) | consistent_seeds,
+            "solutions": 0,
+            "mode": "fallback",
+        }
+
+    certain = set.intersection(*(set(s) for s in solutions))
+    if prior_set:
+        is_early_lv = isinstance(level, int) and 0 < level <= 6
+
+        def _sol_score(s: frozenset[str]) -> tuple[int, ...]:
+            unbought_high = sum(
+                1 for u in s
+                if int((champs_meta.get(u) or {}).get("cost") or 1) >= 4 and u not in (bought_set | seed_set)
+            )
+            total_cost = sum(int((champs_meta.get(u) or {}).get("cost") or 1) for u in s)
+            if is_early_lv:
+                return (
+                    len(s & bought_set),
+                    len(s & seed_set),
+                    -unbought_high,
+                    len(s & pref_set),
+                    -total_cost,
+                    -len(s),
+                )
+            return (
+                len(s & bought_set),
+                len(s & seed_set),
+                len(s & pref_set),
+                -total_cost,
+                -len(s),
+            )
+
+        best_sol = max(solutions, key=_sol_score)
+        # Only promote non-certain units that are both in an exact valid board AND in prior_set (locked comp / bought / recap).
+        inferred = certain | (set(best_sol) & prior_set)
+    else:
+        inferred = set(certain)
+    return {
+        "certain": certain,
+        "inferred": inferred,
+        "solutions": len(solutions),
+        "mode": mode,
+    }
+
 

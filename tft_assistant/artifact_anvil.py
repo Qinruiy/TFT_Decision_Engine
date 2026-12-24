@@ -111,11 +111,12 @@ def locate_anvil_icon_row(image: Image.Image) -> list[tuple[tuple[int, int, int,
     if len(dedup) < 3:
         return []
 
-    # Find the cleanest evenly spaced horizontal row of 3-4 equal-sized squares (ignoring noisy side borders).
+    # Find the cleanest evenly spaced horizontal row of 3-5 equal-sized squares (ignoring noisy side borders).
     from itertools import combinations
 
+    roi_h, roi_w = roi.shape[:2]
     best_group = []
-    best_rank = (-1, -1e9)
+    best_rank = (-1, -1, -1e9)
     for anchor in dedup:
         ax, ay, aw, ah = anchor
         acy = ay + ah * 0.5
@@ -128,6 +129,7 @@ def locate_anvil_icon_row(image: Image.Image) -> list[tuple[tuple[int, int, int,
         row.sort(key=lambda b: b[0])
         if len(row) < 3 or len(row) > 9:
             continue
+        # Pass 1: Strict contiguous equally spaced row of 5 / 4 / 3 icons.
         for k in (5, 4, 3):
             if len(row) < k:
                 continue
@@ -138,13 +140,63 @@ def locate_anvil_icon_row(image: Image.Image) -> list[tuple[tuple[int, int, int,
                 g_min, g_max = min(gaps), max(gaps)
                 if g_max > g_min * 1.22:
                     continue
-                # Score: prefer 5/4 icons over 3, tight spacing consistency, and square aspect ratios
                 gap_spread = (g_max - g_min) / max(float(aw), 1.0)
                 y_spread = (max(b[1] for b in combo) - min(b[1] for b in combo)) / max(float(ah), 1.0)
-                rank = (k, -(gap_spread + y_spread))
+                rank = (k, k, -(gap_spread + y_spread))
                 if rank > best_rank:
                     best_rank = rank
                     best_group = list(combo)
+
+        # Pass 2: Integer-step gap interpolation (recovers 1 missing interior icon when an armory
+        # icon's border blends with the card artwork or mouse cursor, e.g. 4-choice anvil seeing slots 0, 1, 3).
+        for k in (4, 3):
+            if len(row) < k:
+                continue
+            for combo in combinations(row, k):
+                gaps = [combo[i + 1][0] - combo[i][0] for i in range(k - 1)]
+                step = min(gaps)
+                if not (aw * 1.5 <= step <= aw * 5.2):
+                    continue
+                mults = [int(round(g / float(step))) for g in gaps]
+                if not all(m in (1, 2) for m in mults):
+                    continue
+                total_slots = 1 + sum(mults)
+                if total_slots != k + 1 or total_slots not in (4, 5):
+                    continue
+                errs = [abs(g - m * step) / float(step) for g, m in zip(gaps, mults)]
+                if max(errs) > 0.14:
+                    continue
+                # Refine step using total span so interpolated interior box stays pixel-accurate.
+                refined_step = (combo[-1][0] - combo[0][0]) / float(total_slots - 1)
+                med_y = int(round(float(np.median([b[1] for b in combo]))))
+                med_w = int(round(float(np.median([b[2] for b in combo]))))
+                med_h = int(round(float(np.median([b[3] for b in combo]))))
+                if med_y < 0 or med_y + med_h > roi_h:
+                    continue
+                slot_map: dict[int, tuple[int, int, int, int]] = {}
+                cur_idx = 0
+                slot_map[0] = combo[0]
+                for box_b, m in zip(combo[1:], mults):
+                    cur_idx += m
+                    slot_map[cur_idx] = box_b
+                full_group: list[tuple[int, int, int, int]] = []
+                valid_bounds = True
+                for j in range(total_slots):
+                    if j in slot_map:
+                        full_group.append(slot_map[j])
+                    else:
+                        ix = int(round(combo[0][0] + j * refined_step))
+                        if ix < 0 or ix + med_w > roi_w:
+                            valid_bounds = False
+                            break
+                        full_group.append((ix, med_y, med_w, med_h))
+                if not valid_bounds or len(full_group) != total_slots:
+                    continue
+                y_spread = (max(b[1] for b in combo) - min(b[1] for b in combo)) / max(float(ah), 1.0)
+                rank = (total_slots, k, -(sum(errs) + y_spread + 0.15))
+                if rank > best_rank:
+                    best_rank = rank
+                    best_group = full_group
     if len(best_group) < 3:
         return []
 

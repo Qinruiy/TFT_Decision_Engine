@@ -15,7 +15,7 @@ from .data import DATA, HTTP_HEADERS
 
 
 def is_consumable(identifier):
-    return any(tag in identifier.casefold() for tag in ("consumable", "reforger", "itemremover", "duplicator"))
+    return any(tag in identifier.casefold() for tag in ("consumable", "reforger", "itemremover", "duplicator", "salvager", "uniqueitem"))
 
 
 def base_item_id(identifier):

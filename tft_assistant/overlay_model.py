@@ -9,7 +9,12 @@ from .custom_comps import CUSTOM_PROVIDER, load_custom_comps
 from .data import DATA, atomic_json
 from .hotkeys import CAPTURE_HOTKEY, QUICK_LOOKUP_HOTKEY
 from .lookup import compare_augments, find_comp, positioning
-from .s19_mechanics import build_comp_tactical_tips, evaluate_board_traits, load_s19_mechanics
+from .s19_mechanics import (
+    build_comp_tactical_tips,
+    evaluate_board_traits,
+    infer_board_units_from_traits,
+    load_s19_mechanics,
+)
 from .team_planner import encode_team_code
 from .visual_attributes import base_item_id
 
@@ -261,8 +266,8 @@ def build_comp_tempo_plan(pace_badge="", guide_title="", *, units=None, three_st
     }
 
 
-def pacing_advice(stage, level, gold, pace_badge="", guide_title="", *, units=None):
-    """Concise, deterministic economy & rolling pacing tip from stage/level/gold + comp archetype."""
+def pacing_advice(stage, level, gold, pace_badge="", guide_title="", *, units=None, hp=None):
+    """Concise, deterministic economy & rolling pacing tip from stage/level/gold/hp + comp archetype."""
     alert = seraphine_unlock_alert(stage, units)
     if alert:
         return alert
@@ -272,6 +277,14 @@ def pacing_advice(stage, level, gold, pace_badge="", guide_title="", *, units=No
     reroll_three = any(k in text for k in ("3费", "7级"))
     fast_high = any(k in text for k in ("速8", "速9", "8级", "9级", "运营", "高费"))
 
+    # Low-HP emergency survival mode: abandon greed/saving 50g/Fast-9 and stabilize to save LP!
+    if isinstance(hp, int) and 1 <= hp <= 35 and (stage_num is None or stage_num >= 3):
+        if hp <= 25 or (stage_num is not None and stage_num >= 4):
+            if isinstance(level, int) and level >= 9:
+                return f"🩸 残血锁血(HP {hp}) · 当前 {level} 级直接梭哈 D 干追二星五费 + 散件应合尽合先苟分"
+            return f"🩸 残血锁血(HP {hp}) · 放弃存息/强冲 9，当前人口梭哈 D 干保二星 + 散件应合尽合先苟分"
+        return f"🩸 血量偏低(HP {hp}) · 减少贪经济，优先补核心二星与合即战力成装稳血"
+
     if stage_num is not None and stage_num <= 2:
         if gold is not None and gold >= 30:
             return "前期节奏 · 经济良好，继续吃利息并留体系卡与散件"
@@ -279,15 +292,30 @@ def pacing_advice(stage, level, gold, pace_badge="", guide_title="", *, units=No
 
     if reroll_low:
         target_lv = 5 if ("1费" in text or "5级" in text) else 6
+        if (level is not None and level >= 9) or (stage_num is not None and stage_num >= 6 and (level is None or level >= 8)):
+            if gold is not None and gold >= 40:
+                return "9级大成期 · 经济充足，稳搜高费二星外挂或调整决赛对位"
+            return "决赛大成期 · 聚焦补高费质量、凑齐神装与针对决赛圈对位"
+        if (level is not None and level >= 8) or (stage_num is not None and stage_num >= 5):
+            if gold is not None and gold >= 40:
+                return "后期上人口 · 赌狗核心成型后经济充裕，可冲 9 级补高费上限"
+            return "后期决战 · 补齐体系高费卡与前排/副C神装，注意站位对位"
         if level is not None and level < target_lv:
             return f"低费赌狗 · 存钱到 {target_lv} 级再卡 50 利息慢 D 追三"
+        disp_lv = level if (isinstance(level, int) and level > target_lv) else target_lv
         if gold is not None and gold >= 50:
-            return f"{target_lv}级慢D · 保持 50 金以上吃满利息追三星核心"
+            return f"{disp_lv}级慢D · 保持 50 金以上吃满利息追三星核心"
         if gold is not None and gold < 20:
-            return f"{target_lv}级节奏 · 经济偏低，若血量健康先停手回血存 50 利息"
-        return f"{target_lv}级慢D · 听牌多可直接小搜补质量，否则存满 50 金"
+            return f"{disp_lv}级节奏 · 经济偏低，若血量健康先停手回血存 50 利息"
+        return f"{disp_lv}级慢D · 听牌多可直接小搜补质量，否则存满 50 金"
 
     if reroll_three:
+        if (level is not None and level >= 9) or (stage_num is not None and stage_num >= 6 and (level is None or level >= 8)):
+            return "决赛大成期 · 聚焦补高费质量、凑齐神装与针对决赛圈对位"
+        if level is not None and level >= 8:
+            if gold is not None and gold >= 40:
+                return "8级后期 · 经济充裕，视核心星级决定继续追三或冲 9 补五费"
+            return "8级后期 · 补齐羁绊高费与副C装备，针对决赛圈调站位"
         if level is not None and level < 7:
             return "三费赌狗 · 稳经济尽早上 7 级，再卡 50 利息慢 D 三费主C"
         if gold is not None and gold >= 50:
@@ -552,7 +580,72 @@ def build_spatula_pan_advice(scan, catalog, details=None):
     return f"已持{sp_names}：按目标羁绊留散件合纹章，或留待合冠冕(+1人口)", protected
 
 
-def craftable_and_carousel(scan, details, catalog):
+_JEWELED_LOTUS_AUG_IDS = frozenset({"DA_JeweledLotus_I", "DA_JeweledLotus_II"})
+_SALVAGE_AUG_IDS = frozenset({"DA_SalvageBin", "DA_SalvageBinPlus"})
+_SPELL_CRIT_CORE_ITEMS = frozenset({"DA_JeweledGauntlet", "DA_InfinityEdge"})
+
+
+def salvage_active_mode(scan=None, owned_augments=None) -> str | None:
+    """Return active zero-cost item disassembly mode: 'salvage_bin', 'gwen_scissor', or 'gwen_encounter'."""
+    augs = list(owned_augments or ())
+    if isinstance(scan, dict):
+        augs.extend(scan.get("owned_augments") or ())
+    if any(str(a) in _SALVAGE_AUG_IDS for a in augs if a):
+        return "salvage_bin"
+    if isinstance(scan, dict) and scan.get("has_salvager"):
+        return "gwen_scissor"
+    if isinstance(scan, dict) and scan.get("gwen_salvage_encounter"):
+        s_maj, s_min = _parse_stage(scan.get("stage"))
+        # Gwen grants special scissors after the first 2 carousels (2-4 & 3-4); encourage slamming through mid-game (<=4-3).
+        if s_maj is None or s_maj <= 3 or (s_maj == 4 and (s_min is None or s_min <= 3)):
+            return "gwen_encounter"
+    return None
+_LOTUS_CRIT_REPLACEMENTS: dict[str, tuple[str, ...]] = {
+    "DA_JeweledGauntlet": (
+        "DA_RabadonsDeathcap", "DA_ArchangelsStaff", "DA_HextechGunblade", "DA_GiantSlayer", "DA_NashorsTooth",
+    ),
+    "DA_InfinityEdge": (
+        "DA_Deathblade", "DA_GiantSlayer", "DA_StrikersFlail", "DA_KrakensFury", "DA_GuinsoosRageblade",
+    ),
+}
+
+
+def has_jeweled_lotus(owned_augments=None, scan=None) -> bool:
+    """Return True when the player already owns Jeweled Lotus I or II (team-wide spell crit)."""
+    augs = list(owned_augments or ())
+    if isinstance(scan, dict):
+        augs.extend(scan.get("owned_augments") or ())
+    return any(str(a) in _JEWELED_LOTUS_AUG_IDS for a in augs if a)
+
+
+def _lotus_substitute_item(item_id: str, group: dict | None, existing_ids: set[str], recipes: dict, catalog) -> tuple[str, str] | None:
+    """Pick the best non-crit damage substitute when Jeweled Lotus already grants spell crit."""
+    base_iid = base_item_id(item_id)
+    fallbacks = _LOTUS_CRIT_REPLACEMENTS.get(base_iid)
+    if not fallbacks:
+        return None
+    # Prefer the carrier's own high-stat non-crit choices first (e.g. Deathcap/Archangel for AP, Deathblade/GS for AD)
+    for ch in ((group or {}).get("choices") or [])[:12]:
+        cid = base_item_id(ch.get("id") or "")
+        if (
+            cid
+            and cid not in _SPELL_CRIT_CORE_ITEMS
+            and cid not in existing_ids
+            and "Component_" not in cid
+            and "Emblem" not in cid
+            and "Tactician" not in cid
+            and len(recipes.get(cid) or ()) == 2
+        ):
+            nm = ch.get("name") or (catalog.name(cid) if catalog else cid)
+            if "纹章" not in nm and "转职" not in nm:
+                return cid, nm
+    for fid in fallbacks:
+        if fid not in existing_ids and len(recipes.get(fid) or ()) == 2:
+            return fid, (catalog.name(fid) if catalog else fid)
+    return None
+
+
+def craftable_and_carousel(scan, details, catalog, *, owned_augments=None):
     """Compute craftable core items, data-driven carousel priorities, and Reforger component advice."""
     if not details or not catalog:
         return {
@@ -562,6 +655,7 @@ def craftable_and_carousel(scan, details, catalog):
             "reforge_candidates": [], "reforge_line": None, "spat_pan_line": None, "priority_mode": "carry_first",
         }
     recipes = (catalog.pack.get("academy") or {}).get("recipes") or catalog.pack.get("recipes", {})
+    lotus_active = has_jeweled_lotus(owned_augments, scan)
     parts = Counter((scan or {}).get("inventory_components") or {})
     held_finished = Counter(
         base_item_id(item) for item in (
@@ -584,6 +678,7 @@ def craftable_and_carousel(scan, details, catalog):
     prio_profile = _comp_item_priority_profile(details, role_gear, catalog)
     desired = []
     role_alt_pool = {}
+    lotus_replaced_any = False
     for role, group in role_gear:
         unit_obj = group.get("unit") or {}
         item_list = builds.get(unit_obj.get("id"), group.get("summary") or [])
@@ -591,13 +686,34 @@ def craftable_and_carousel(scan, details, catalog):
             it["id"] for it in (group.get("choices") or [])[:10]
             if it.get("id") and "Component_" not in it["id"]
             and "纹章" not in (it.get("name") or "") and "转职" not in (it.get("name") or "")
+            and (not lotus_active or base_item_id(it["id"]) not in _SPELL_CRIT_CORE_ITEMS)
         }
         role_alt_pool.setdefault(role, set()).update(alt_ids)
+        unit_picked_ids = {
+            base_item_id(it["id"]) for it in item_list[:3]
+            if it.get("id") and "Component_" not in it["id"]
+        }
         for it in item_list[:3]:
             if it.get("id") and "Component_" not in it["id"]:
-                desired.append((it["id"], it.get("name") or catalog.name(it["id"]), unit_obj.get("name", ""), role))
+                iid = it["id"]
+                inm = it.get("name") or catalog.name(iid)
+                if lotus_active and base_item_id(iid) in _SPELL_CRIT_CORE_ITEMS:
+                    lotus_replaced_any = True
+                    # If the player already built IE/JG before picking Lotus, keep it so it credits cleanly;
+                    # otherwise swap out IE/JG so we never recommend crafting/grabbing them!
+                    if held_finished[base_item_id(iid)] <= 0:
+                        sub_pair = _lotus_substitute_item(iid, group, unit_picked_ids, recipes, catalog)
+                        if sub_pair:
+                            iid, inm = sub_pair
+                            unit_picked_ids.add(base_item_id(iid))
+                        else:
+                            continue
+                desired.append((iid, inm, unit_obj.get("name", ""), role))
     existing_desired_ids = {row[0] for row in desired}
     for sub_iid, sub_nm, sub_unm in prio_profile["sub_anchor_items"]:
+        if lotus_active and base_item_id(sub_iid) in _SPELL_CRIT_CORE_ITEMS and held_finished[base_item_id(sub_iid)] <= 0:
+            lotus_replaced_any = True
+            continue
         if sub_iid not in existing_desired_ids:
             desired.append((sub_iid, sub_nm, sub_unm, "副C"))
 
@@ -695,26 +811,112 @@ def craftable_and_carousel(scan, details, catalog):
                 "recipe": "+".join(catalog.name(c) for c in recipe),
             })
 
+    stage_num, _ = _parse_stage((scan or {}).get("stage"))
+    player_hp = (scan or {}).get("hp")
+    low_hp_survival = bool(
+        isinstance(player_hp, int) and 1 <= player_hp <= 35 and (stage_num is None or stage_num >= 3)
+    )
+    salvage_mode = salvage_active_mode(scan, owned_augments)
+
     # Scarce carry-component protection ("防手滑"): warn when a craftable non-carry item
     # consumes a component still strictly needed by an unbuilt primary-carry (主C) core item.
+    # Automatically bypassed in Low-HP Emergency Survival Mode ("应合尽合") OR when bench is
+    # hoarding >= 4 raw components (slaming tempo items beats bleeding early HP!).
+    _TEMPO_FLEX_ORDER = tuple(
+        fid for fid in (
+            "DA_GargoyleStoneplate", "DA_WarmogsArmor", "DA_SunfireCape", "DA_Evenshroud",
+            "DA_SpiritVisage", "DA_SteadfastHeart", "DA_IonicSpark", "DA_ProtectorsVow",
+            "DA_SpearOfShojin", "DA_JeweledGauntlet", "DA_InfinityEdge", "DA_GuinsoosRageblade",
+            "DA_Bloodthirster", "DA_HandOfJustice", "DA_SteraksGage", "DA_TitansResolve",
+            "DA_Morellonomicon", "DA_RedBuff", "DA_VoidStaff", "DA_LastWhisper",
+            "DA_AdaptiveHelm", "DA_GiantSlayer", "DA_NashorsTooth", "DA_BlueBuff",
+            "DA_RabadonsDeathcap", "DA_Deathblade", "DA_ArchangelsStaff",
+        )
+        if not (lotus_active and fid in _SPELL_CRIT_CORE_ITEMS)
+    )
     craft_caution_line = None
-    if carry_needed_parts and craftable_now:
-        for c_item in craftable_now:
-            if c_item.get("role") == "主C":
-                continue
-            c_req = Counter(c_item.get("component_ids") or ())
-            for comp_id, used_n in c_req.items():
-                need_c = carry_needed_parts.get(comp_id, 0)
-                if need_c > 0 and (parts.get(comp_id, 0) - used_n) < need_c:
-                    target_carry_item = carry_part_items.get(comp_id, "主C核心装")
-                    c_item["caution"] = f"会占用主C【{target_carry_item}】的{catalog.name(comp_id)}"
-                    if not craft_caution_line:
-                        craft_caution_line = (
-                            f"防手滑：先合【{c_item['name']}】会占用主C【{target_carry_item}】的{catalog.name(comp_id)}"
-                        )
+    tempo_slam_line = None
+    if low_hp_survival and parts.total() >= 2:
+        if craftable_now:
+            top_names = " / ".join(c["name"] for c in craftable_now[:2])
+            craft_caution_line = f"🩸 残血锁血(HP {player_hp})：散件应合尽合！立合【{top_names}】先保血"
+        else:
+            flex_hits = []
+            for fid in _TEMPO_FLEX_ORDER:
+                frec = recipes.get(fid) or []
+                if len(frec) == 2 and Counter(frec) <= parts:
+                    fnm = catalog.name(fid)
+                    if fnm and fnm not in flex_hits:
+                        flex_hits.append(fnm)
+                if len(flex_hits) >= 2:
                     break
+            if flex_hits:
+                craft_caution_line = (
+                    f"🩸 残血锁血(HP {player_hp})：别等完美神装，散件应合尽合！可立合【{' / '.join(flex_hits)}】苟分"
+                )
+            elif parts.total() >= 3:
+                craft_caution_line = (
+                    f"🩸 残血锁血(HP {player_hp})：备战堆有 {parts.total()} 件散件，尽量合即战力成装先保血"
+                )
+    else:
+        # Gwen Scissors / Salvage Bin OR early/mid anti-hoarding tempo slams:
+        # - With Gwen's Scissor Salvager or Salvage Bin, slamming completed items has ZERO sunk cost
+        #   because they can be cleanly disassembled back into components -> encourage slamming at >=2 components!
+        # - Otherwise, trigger anti-hoarding tempo slams when holding >=4 raw components with no BiS craftable.
+        slam_threshold = 2 if salvage_mode else 4
+        if not craftable_now and parts.total() >= slam_threshold:
+            comp_alt_ids = set().union(*role_alt_pool.values()) if role_alt_pool else set()
+            alt_hits: list[str] = []
+            for fid in _TEMPO_FLEX_ORDER:
+                if fid not in comp_alt_ids:
+                    continue
+                frec = recipes.get(fid) or []
+                if len(frec) == 2 and Counter(frec) <= parts:
+                    fnm = catalog.name(fid)
+                    if fnm and fnm not in alt_hits:
+                        alt_hits.append(fnm)
+                if len(alt_hits) >= 2:
+                    break
+            if len(alt_hits) < 2:
+                for fid in _TEMPO_FLEX_ORDER:
+                    frec = recipes.get(fid) or []
+                    if len(frec) == 2 and Counter(frec) <= parts:
+                        fnm = catalog.name(fid)
+                        if fnm and fnm not in alt_hits:
+                            alt_hits.append(fnm)
+                    if len(alt_hits) >= 2:
+                        break
+            if alt_hits:
+                if salvage_mode == "salvage_bin":
+                    tempo_slam_line = (
+                        f"✂ 打捞桶（卖卡无损拆件）：备战有 {parts.total()} 件散件，放心先合【{' / '.join(alt_hits)}】打连胜保血，随时卖卡拆回做神装"
+                    )
+                elif salvage_mode in ("gwen_scissor", "gwen_encounter"):
+                    tempo_slam_line = (
+                        f"✂ 格温打捞术（剪子无损拆件）：备战有 {parts.total()} 件散件，放心先合【{' / '.join(alt_hits)}】打连胜保血，后续随时剪回做神装"
+                    )
+                else:
+                    tempo_slam_line = (
+                        f"合过渡保血：备战已堆 {parts.total()} 件散件，别贪完美神装，可先合【{' / '.join(alt_hits)}】稳血保容错"
+                    )
 
-    stage_num, _ = _parse_stage((scan or {}).get("stage"))
+        # Only warn "防手滑" when bench is NOT overloaded (<=3 components) AND no zero-cost salvage/scissors mode is active!
+        if carry_needed_parts and craftable_now and parts.total() <= 3 and not salvage_mode:
+            for c_item in craftable_now:
+                if c_item.get("role") == "主C":
+                    continue
+                c_req = Counter(c_item.get("component_ids") or ())
+                for comp_id, used_n in c_req.items():
+                    need_c = carry_needed_parts.get(comp_id, 0)
+                    if need_c > 0 and (parts.get(comp_id, 0) - used_n) < need_c:
+                        target_carry_item = carry_part_items.get(comp_id, "主C核心装")
+                        c_item["caution"] = f"会占用主C【{target_carry_item}】的{catalog.name(comp_id)}"
+                        if not craft_caution_line:
+                            craft_caution_line = (
+                                f"防手滑：先合【{c_item['name']}】会占用主C【{target_carry_item}】的{catalog.name(comp_id)}"
+                            )
+                        break
+
     late_carousel = bool(stage_num is not None and stage_num >= 5)
 
     if late_carousel:
@@ -762,6 +964,8 @@ def craftable_and_carousel(scan, details, catalog):
                 iid = it.get("id")
                 if not iid or "Component_" in iid:
                     continue
+                if lotus_active and base_item_id(iid) in _SPELL_CRIT_CORE_ITEMS:
+                    continue
                 if extra_remaining[iid] > 0:
                     extra_remaining[iid] -= 1
                     continue
@@ -772,18 +976,30 @@ def craftable_and_carousel(scan, details, catalog):
     else:
         carousel_mode = "components"
         carousel_label = "选秀抢" + prio_profile["label_suffix"]
-        # Data-driven per-comp role weighting (Tank-First vs Balanced vs Carry-First) + pair-completion bonus.
+        # Data-driven per-comp role weighting + strong instant-slam & scarce-carry-component priority.
+        # Picking a component that IMMEDIATELY completes a missing 主C core item with an existing bench
+        # component should strongly outrank un-craftable tank belts/vests.
         deficit = needed_parts - parts
         part_scores = Counter()
         avail = Counter(parts)
         weights = prio_profile["weights"]
         p_bonus = prio_profile["pair_bonus"]
-        for item_id, _, _, role in ordered_missing:
+        instant_slam_map: dict[str, tuple[int, str]] = {}
+        _ROLE_SLAM_BONUS = {"主C": 1.85, "主坦": 1.10, "副C": 0.75, "副坦": 0.65}
+        _ROLE_SLAM_PRIO = {"主C": 0, "主坦": 1, "副C": 2, "副坦": 3}
+
+        def _mark_instant(cid_need: str, role_lbl: str, item_lbl: str):
+            pr = _ROLE_SLAM_PRIO.get(role_lbl, 9)
+            prev_m = instant_slam_map.get(cid_need)
+            if prev_m is None or pr < prev_m[0]:
+                instant_slam_map[cid_need] = (pr, item_lbl)
+
+        for item_id, item_name, _, role in ordered_missing:
             recipe = recipes.get(item_id) or []
             if len(recipe) != 2:
                 continue
             w_role = weights.get(role, 1.0)
-            pb = p_bonus.get(role, 0.3)
+            pb = max(p_bonus.get(role, 0.3), _ROLE_SLAM_BONUS.get(role, 0.65))
             c1, c2 = recipe[0], recipe[1]
             if c1 == c2:
                 if avail[c1] >= 2:
@@ -791,6 +1007,7 @@ def craftable_and_carousel(scan, details, catalog):
                 elif avail[c1] == 1:
                     avail[c1] -= 1
                     part_scores[c1] += w_role + pb
+                    _mark_instant(c1, role, item_name)
                 else:
                     part_scores[c1] += w_role * 2.0
             else:
@@ -801,12 +1018,21 @@ def craftable_and_carousel(scan, details, catalog):
                 elif has1 and not has2:
                     avail[c1] -= 1
                     part_scores[c2] += w_role + pb
+                    _mark_instant(c2, role, item_name)
                 elif has2 and not has1:
                     avail[c2] -= 1
                     part_scores[c1] += w_role + pb
+                    _mark_instant(c1, role, item_name)
                 else:
                     part_scores[c1] += w_role
                     part_scores[c2] += w_role
+
+        # Extra scarcity priority when 主C strictly needs >=2 copies of the same component (e.g. 2-3 BF Swords),
+        # unless the comp is explicitly tank-first with no instant carry slam ready on bench.
+        for cid, need_c in carry_needed_parts.items():
+            if need_c >= 2 and deficit.get(cid, 0) >= 2:
+                if prio_profile["mode"] != "tank_first" or cid in instant_slam_map:
+                    part_scores[cid] += 0.55 * (min(need_c, 3) - 1)
 
         ref_carousel = prio_profile["ref_carousel"]
         for rank_i, ref_id in enumerate(ref_carousel[:2]):
@@ -826,7 +1052,12 @@ def craftable_and_carousel(scan, details, catalog):
         if not ranked_parts and ref_carousel:
             ranked_parts = [(cid, 1) for cid in ref_carousel if "Component_" in cid][:3]
         carousel_components = [
-            {"id": cid, "name": catalog.name(cid), "need": cnt}
+            {
+                "id": cid,
+                "name": catalog.name(cid),
+                "need": cnt,
+                "instant_item": instant_slam_map[cid][1] if cid in instant_slam_map else None,
+            }
             for cid, cnt in ranked_parts[:3]
         ]
 
@@ -920,6 +1151,9 @@ def craftable_and_carousel(scan, details, catalog):
     return {
         "craftable_now": craftable_now,
         "craft_caution_line": craft_caution_line,
+        "tempo_slam_line": tempo_slam_line,
+        "lotus_replaced": bool(lotus_active and lotus_replaced_any),
+        "salvage_mode": salvage_mode,
         "carousel_components": carousel_components,
         "carousel_mode": carousel_mode,
         "carousel_label": carousel_label,
@@ -1625,42 +1859,164 @@ def _synthesize_early_units(details, catalog, row_map: dict[str, float], mech: d
 
 
 def _build_mid_units(early_units: list[dict], details, catalog, row_map: dict[str, float], mech: dict) -> list[dict]:
-    """Expand a 4-unit Stage 2 opener into a balanced 6-unit Stage 3 mid-game board."""
+    """Build a balanced 6-unit Stage 3 mid-game board that upgrades early fillers into final-comp 1-3 cost cores."""
     champs_mech = mech.get("champions") or {}
     traits_meta = mech.get("traits") or {}
     final_ids = [u["id"] for u in ((details or {}).get("units") or []) if isinstance(u, dict) and u.get("id")]
     if not final_ids:
         final_ids = list(((details or {}).get("reference") or {}).get("units") or [])
     final_set = set(final_ids)
+    three_star_set = {
+        u["id"] for u in ((details or {}).get("three_star_targets") or [])
+        if isinstance(u, dict) and u.get("id")
+    }
+    role_gear = list(core_gear((details or {}).get("gear") or []))
+    carry_id = next((g["unit"]["id"] for r, g in role_gear if r == "主C" and g.get("unit")), None)
+    tank_id = next((g["unit"]["id"] for r, g in role_gear if r == "主坦" and g.get("unit")), None)
+    core_role_ids = {x for x in (carry_id, tank_id) if x}
 
-    mid = [dict(u, items=list(u.get("items") or [])) for u in early_units[:6]]
-    chosen = [u["id"] for u in mid]
+    def _cost_of(uid: str) -> int:
+        cinfo = champs_mech.get(uid) or {}
+        if cinfo.get("cost"):
+            return int(cinfo["cost"])
+        return int((catalog.entities["champions"].get(uid) or {}).get("cost") or 1)
+
+    def _has_unique_trait(uid: str) -> bool:
+        return any(
+            (traits_meta.get(tid) or {}).get("is_unique")
+            for tid in ((champs_mech.get(uid) or {}).get("traits") or ())
+        )
+
+    def _stage3_available(uid: str, pool_set: set[str]) -> bool:
+        if uid not in catalog.entities["champions"]:
+            return False
+        cinfo = champs_mech.get(uid) or {}
+        cost = _cost_of(uid)
+        ulk = cinfo.get("unlock") or {}
+        if cost >= 4 or (ulk.get("level_required") and int(ulk["level_required"]) >= 7):
+            return False
+        # Respect S19 Stage-2/3 companion unlock dependencies
+        if uid == "DA_Tibbers19" and "DA_Annie19" not in pool_set:
+            return False
+        if uid == "DA_Kobuko19" and "DA_Ziggs19" not in pool_set:
+            return False
+        return True
+
+    early_clean = [dict(u, items=list(u.get("items") or [])) for u in (early_units or []) if u.get("id")]
+    early_by_id = {u["id"]: u for u in early_clean}
+    avail_pool = final_set | set(early_by_id)
+
+    # Identify which 1-3 cost final units are ready to field in Stage 3 (Level 6).
+    stage3_final_low = [uid for uid in final_ids if _stage3_available(uid, avail_pool)]
+    carry_ready_mid = bool(carry_id and carry_id in stage3_final_low)
+
+    mid: list[dict] = []
+    chosen: list[str] = []
+    displaced_items: list[str] = []
+
+    def _push_unit(uid: str, items=None, stars=1):
+        if not uid or uid in chosen or uid not in catalog.entities["champions"] or len(mid) >= 6:
+            return
+        prev = early_by_id.get(uid)
+        info = catalog.entities["champions"][uid]
+        chosen.append(uid)
+        mid.append({
+            "id": uid,
+            "name": info["name"],
+            "cost": info.get("cost", 1),
+            "stars": (prev.get("stars", 1) if prev else stars),
+            "items": list(items if items is not None else (prev.get("items") or [] if prev else [])),
+            "board_index": None,
+        })
+
+    # Step 1: Keep early-board units that belong to the final comp; also keep an item-holding
+    #         non-final carry bridge ONLY when the final main carry is 4-5 cost (not yet fielded at Lv6).
+    remaining_early_fillers: list[dict] = []
+    for eu in early_clean:
+        uid = eu["id"]
+        if uid in final_set:
+            _push_unit(uid)
+        elif eu.get("items") and not carry_ready_mid:
+            _push_unit(uid)
+        else:
+            if eu.get("items") and not displaced_items:
+                displaced_items = list(eu["items"])
+            remaining_early_fillers.append(eu)
+
+    # Step 2: Field final-comp Stage 3 core 1-3 cost units in strict priority order:
+    #         (1) Seraphine (must evolve from Stage 3) & 3-star targets & 1-3 cost main carry/tank
+    #         (2) Unlock prerequisites (Annie for Tibbers, Ziggs for Kobuko)
+    #         (3) Unique-trait 1-3 cost units (Amumu / Malzahar) that get 0 non-unique trait score
+    #         (4) All other Stage 3 final-comp 1-3 cost units
+    def _mid_final_priority(uid: str):
+        is_sera = (uid == SERAPHINE_ID)
+        is_star = (uid in three_star_set)
+        is_core = (uid in core_role_ids)
+        is_prereq = (
+            (uid == "DA_Annie19" and "DA_Tibbers19" in stage3_final_low)
+            or (uid == "DA_Ziggs19" and "DA_Kobuko19" in stage3_final_low)
+        )
+        is_uniq = _has_unique_trait(uid)
+        return (
+            0 if (is_sera or is_star or is_core) else (1 if is_prereq else (2 if is_uniq else 3)),
+            0 if is_sera else (1 if is_core else (2 if is_star else 3)),
+            -_cost_of(uid),
+            final_ids.index(uid) if uid in final_ids else 99,
+        )
+
+    for uid in sorted(stage3_final_low, key=_mid_final_priority):
+        if len(mid) >= 6:
+            break
+        if uid in chosen:
+            continue
+        # Ensure companion unlock prerequisite is already in mid (or pushed before it)
+        if uid == "DA_Tibbers19" and "DA_Annie19" not in chosen:
+            if "DA_Annie19" in stage3_final_low and len(mid) <= 4:
+                _push_unit("DA_Annie19")
+            else:
+                continue
+        if uid == "DA_Kobuko19" and "DA_Ziggs19" not in chosen:
+            if "DA_Ziggs19" in stage3_final_low and len(mid) <= 4:
+                _push_unit("DA_Ziggs19")
+            else:
+                continue
+        _push_unit(uid)
+
+    # Hand off any displaced early holder items to the fielded 1-3 cost final main carry if empty.
+    if displaced_items and carry_id in chosen:
+        for row in mid:
+            if row["id"] == carry_id and not row["items"]:
+                row["items"] = list(displaced_items)
+                break
+
     if len(mid) >= 6:
         return mid[:6]
 
-    # Candidate pool for slots 5 & 6: prioritize final comp 1-3 cost units, then unlocked 2-3 cost synergy bridges
+    # Step 3: For Fast-8/9 comps whose final 1-3 cost core has <6 units, fill remaining slots by
+    #         preferring existing Stage 2 early fillers for continuity, then unlocked 2-3 cost synergy bridges.
     candidates = []
+    for eu in remaining_early_fillers:
+        uid = eu["id"]
+        if uid not in chosen and uid in catalog.entities["champions"]:
+            candidates.append((9.5, _cost_of(uid), uid))
+
     for uid in final_ids:
         if uid in chosen or uid not in catalog.entities["champions"]:
             continue
         cinfo = champs_mech.get(uid) or {}
-        cost = int(cinfo.get("cost") or catalog.entities["champions"][uid].get("cost", 1))
+        cost = _cost_of(uid)
         ulk = cinfo.get("unlock") or {}
-        if cost >= 5 or (ulk.get("level_required") and int(ulk["level_required"]) >= 7):
-            continue
-        if cost <= 3:
-            candidates.append((12.0, cost, uid))
-        elif cost == 4 and not ulk:
+        if cost == 4 and not ulk:
             candidates.append((3.0, cost, uid))
 
-    # Also add unlocked 2-3 cost non-final synergy bridges if needed
     target_traits = set()
     for uid in final_ids:
         for tid in ((champs_mech.get(uid) or {}).get("traits") or []):
             if not (traits_meta.get(tid) or {}).get("is_unique"):
                 target_traits.add(tid)
+    seen_cands = {c[2] for c in candidates}
     for uid, cinfo in champs_mech.items():
-        if uid in chosen or uid in final_set or uid not in catalog.entities["champions"]:
+        if uid in chosen or uid in final_set or uid in seen_cands or uid not in catalog.entities["champions"]:
             continue
         cost = int(cinfo.get("cost") or 1)
         if cost > 3 or cinfo.get("unlock"):
@@ -1691,16 +2047,7 @@ def _build_mid_units(early_units: list[dict], details, catalog, row_map: dict[st
                 best = uid
         if not best:
             break
-        chosen.append(best)
-        info = catalog.entities["champions"][best]
-        mid.append({
-            "id": best,
-            "name": info["name"],
-            "cost": info.get("cost", 1),
-            "stars": 1,
-            "items": [],
-            "board_index": None,
-        })
+        _push_unit(best)
     return mid
 
 
@@ -2032,7 +2379,7 @@ def early_transition_policy(scan, details, *, units=None, carry_id=None, tank_id
         return [], False
 
     roster_ids = {u["id"] for u in (units or []) if isinstance(u, dict) and u.get("id")}
-    board_ids = _infer_board_ids(scan)
+    board_ids = _infer_board_ids(scan, preferred_ids=roster_ids)
     owned_final = len(board_ids & roster_ids)
     carry_owned = bool(carry_id and carry_id in board_ids)
     tank_owned = bool(tank_id and tank_id in board_ids)
@@ -2270,7 +2617,7 @@ def build_stage1_opener_guide(scan, catalog, *, top_comps=None, slams=None, pref
 
 
 def _confirmed_unit_stars(scan) -> dict[str, int]:
-    """Collect highest confirmed star level per champion from stabilized unit_stars and recap_units."""
+    """Collect effective star level per champion from stabilized unit_stars, recap_units, and manual overrides."""
     stars: dict[str, int] = {}
     for uid, st in ((scan or {}).get("unit_stars") or {}).items():
         if uid and isinstance(st, int) and st >= 1:
@@ -2280,6 +2627,10 @@ def _confirmed_unit_stars(scan) -> dict[str, int]:
             st = u.get("stars")
             if isinstance(st, int) and st >= 1:
                 stars[u["id"]] = max(stars.get(u["id"], 0), st)
+    # Explicit manual override (e.g. click portrait to stop highlight at 2★ or force resume at 1★) always wins.
+    for uid, st in ((scan or {}).get("manual_unit_stars") or {}).items():
+        if uid and isinstance(st, int) and st >= 1:
+            stars[uid] = st
     return stars
 
 
@@ -2297,26 +2648,61 @@ _UNIQUE_TRAIT_EXTRA_CHAMPS: dict[str, str] = {
 }
 
 
-def _infer_board_ids(scan) -> set[str]:
-    """Collect confirmed on-board champion IDs from combat recap + active 1-unit unique traits."""
+def _infer_board_ids(scan, *, preferred_ids=None) -> set[str]:
+    """Collect confirmed on-board champion IDs from combat recap + exact left-rail trait deduction."""
     scan = scan or {}
-    board_ids = {
+    recap_ids = {
         u["id"] for u in (scan.get("recap_units") or ())
         if isinstance(u, dict) and u.get("id")
     }
-    active_trait_ids = {
-        t.get("id") for t in (scan.get("traits") or ())
-        if isinstance(t, dict) and t.get("id") and t.get("active", True)
-    }
-    if active_trait_ids:
-        for tid_ex, cid_ex in _UNIQUE_TRAIT_EXTRA_CHAMPS.items():
-            if tid_ex in active_trait_ids:
-                board_ids.add(cid_ex)
+    board_ids = set(recap_ids)
+    raw_traits = list(scan.get("traits") or ())
+    if raw_traits:
+        # 1. Exact constraint backtracking from left-rail trait counts (works even with Damage Recap closed!)
+        held_eq = list(scan.get("equipped_items") or ()) + list(scan.get("inventory_items") or ())
+        bought_ids = {
+            str(uid) for uid, cnt in (scan.get("match_bought_counts") or {}).items()
+            if uid and isinstance(cnt, int) and cnt >= 1
+        }
+        bought_ids.update(
+            str(uid) for uid, cnt in (scan.get("stage1_owned_counts") or {}).items()
+            if uid and isinstance(cnt, int) and cnt >= 1
+        )
+        unlocked_ids = set(_unlocked_unit_ids_from_scan(scan))
+        solved = infer_board_units_from_traits(
+            raw_traits,
+            level=scan.get("level"),
+            seed_units=recap_ids,
+            preferred_units=preferred_ids,
+            bought_units=bought_ids,
+            unlocked_units=unlocked_ids,
+            equipped_items=held_eq,
+        )
+        solved_inferred = set(solved.get("inferred") or ())
+        board_ids.update(solved_inferred)
+        # 2. Direct unique-trait lookup backup (includes Seraphine evolved traits even if count OCR missed)
+        all_trait_ids = {
+            t.get("id") for t in raw_traits
+            if isinstance(t, dict) and t.get("id")
+        }
         mech_u = load_s19_mechanics()
         traits_u = mech_u.get("traits") or {}
-        unique_tids = {t for t in active_trait_ids if (traits_u.get(t) or {}).get("is_unique")}
+        champs_u = mech_u.get("champions") or {}
+        # Filter phantom recap_units (e.g. recording_mode pinned-detail panel portraits scanned on far right)
+        # whenever an exact non-overflow trait solution exists and the extra unit has traits absent from the rail!
+        if recap_ids and solved.get("mode") in ("exact", "inactive_2of3", "kda_star") and solved_inferred:
+            for ruid in list(recap_ids):
+                if ruid in solved_inferred:
+                    continue
+                ct = [t for t in ((champs_u.get(ruid) or {}).get("traits") or ()) if t in traits_u and t != "DA_Collab19"]
+                if ct and any(t not in all_trait_ids for t in ct):
+                    board_ids.discard(ruid)
+        for tid_ex, cid_ex in _UNIQUE_TRAIT_EXTRA_CHAMPS.items():
+            if tid_ex in all_trait_ids:
+                board_ids.add(cid_ex)
+        unique_tids = {t for t in all_trait_ids if (traits_u.get(t) or {}).get("is_unique")}
         if unique_tids:
-            for cid_u, cinfo_u in (mech_u.get("champions") or {}).items():
+            for cid_u, cinfo_u in champs_u.items():
                 if unique_tids.intersection(cinfo_u.get("traits") or ()):
                     board_ids.add(cid_u)
     for bid in list(board_ids):
@@ -2898,7 +3284,7 @@ def build_late_cap_and_emblem_hint(details, units, early_board, carry_id, tank_i
     return {"cap_line": cap_line, "emblem_line": emblem_line, "flex_swap_line": flex_swap_line}
 
 
-def _build_comp_detail(comp_id, details, entry, cand, scan, catalog, source, is_target, slams=None):
+def _build_comp_detail(comp_id, details, entry, cand, scan, catalog, source, is_target, slams=None, *, owned_augments=None):
     units = list((details or entry or {}).get("units") or [])
     three_star_ids = [u["id"] for u in ((details or entry or {}).get("three_star_targets") or [])]
     gear_raw = (details or entry or {}).get("gear") or []
@@ -2924,7 +3310,8 @@ def _build_comp_detail(comp_id, details, entry, cand, scan, catalog, source, is_
         metrics_line = f"吃鸡 {win} · 前四 {top4} · 均名 {avg} · 样本 {cnt}"
         sub_bottom = f"吃鸡 {win} · 前四 {top4}"
 
-    gear_hints = craftable_and_carousel(scan, details, catalog)
+    lotus_active = has_jeweled_lotus(owned_augments, scan)
+    gear_hints = craftable_and_carousel(scan, details, catalog, owned_augments=owned_augments)
     owned_pool = Counter(gear_hints.get("held_finished_counts") or {})
     hand_authored = provider in ("TFT Academy", CUSTOM_PROVIDER)
     builds = {b["unit"]["id"]: b["items"] for b in (details.get("source_builds") or [])} if details and hand_authored else {}
@@ -2946,11 +3333,14 @@ def _build_comp_detail(comp_id, details, entry, cand, scan, catalog, source, is_
             is_owned_it = bool(biid and owned_pool.get(biid, 0) > 0)
             if is_owned_it:
                 owned_pool[biid] -= 1
+            c_note = item_irreplaceable_note(iid)
+            if lotus_active and biid in _SPELL_CRIT_CORE_ITEMS:
+                c_note = "✦ 已有珠光莲花：技能已可暴击，无需再合此装（已自动改推纯面板替代装）"
             formatted_items.append({
                 "id": iid,
                 "name": it.get("name", ""),
                 "recipe": recipe,
-                "core_note": item_irreplaceable_note(iid),
+                "core_note": c_note,
                 "owned": is_owned_it,
             })
         alts = gear_alternatives(group, formatted_items, limit=3)
@@ -3030,7 +3420,7 @@ def _build_comp_detail(comp_id, details, entry, cand, scan, catalog, source, is_
         tempo_plan["level_line"] = custom_tempo
     pacing = pacing_advice(
         (scan or {}).get("stage"), (scan or {}).get("level"), (scan or {}).get("gold"),
-        pace_badge, guide_title, units=units,
+        pace_badge, guide_title, units=units, hp=(scan or {}).get("hp"),
     )
 
     detail = {
@@ -3234,6 +3624,7 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
             aug_comp = compare_augments(
                 catalog, raw_aug_choices, stage, active_target_id,
                 bridge_academy=True, scan=scan, owned_augments=owned_augs,
+                allowed_comps=allowed_comps,
             )
 
         ordered = list(aug_comp.get("ranked", [])) + [row for row in aug_comp.get("choices", []) if row.get("score") is None]
@@ -3257,6 +3648,10 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                 tags.append("已选")
             unlocks = row.get("unlocks_comp")
             unlocks_text = f"★ 解锁 {unlocks['name']}" + (f"（主C {unlocks['unit']}）" if unlocks.get("unit") else "") if unlocks else None
+            rec_comps_line = row.get("recommended_comps_line") if (not active_target_id or unlocks or row.get("recommended_comps_line")) else None
+            # When locked to a comp, keep the card clean unless this augment is a Hero Unlock or Prismatic/Emblem pivot
+            if active_target_id and not unlocks and row.get("fit_tone") != "gold":
+                rec_comps_line = None
             delta = row.get("comp_delta") or 0.0
             items.append({
                 "id": aug_id,
@@ -3265,6 +3660,7 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                 "fit_tag": fit_tag,
                 "fit_tone": fit_tone,
                 "fit_summary": row.get("fit_summary"),
+                "recommended_comps_line": rec_comps_line,
                 "comp_delta": delta,
                 "is_owned": is_owned,
                 "unlocks": f"★ {unlocks['unit'] or unlocks['name']}专属阵容" if unlocks else None,
@@ -3274,7 +3670,7 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                     "augment_id": aug_id,
                     "is_owned": is_owned,
                     "unlocks_comp_id": unlocks["id"] if unlocks else None,
-                    "key": ("aug", idx, aug_id or name, stage_lbl, aug_comp.get("target"), delta, is_owned),
+                    "key": ("aug", idx, aug_id or name, stage_lbl, aug_comp.get("target"), delta, is_owned, rec_comps_line),
                     "name": name,
                     "tier_label": " · ".join(tags),
                     "unlocks_text": unlocks_text,
@@ -3286,7 +3682,7 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
         else:
             target_line = "通用评级（未锁阵，锁阵后自动按目标阵容调权）"
         top_name = items[0]["name"] if items else "识别中"
-        sig = ("augments", hud_badge, target_line, tuple((it["id"], it["name"], it["tags"], it["fit_summary"], it["is_owned"]) for it in items))
+        sig = ("augments", hud_badge, target_line, tuple((it["id"], it["name"], it["tags"], it["fit_summary"], it.get("recommended_comps_line"), it["is_owned"]) for it in items))
         return {
             "mode": "augments",
             "hud_badge": hud_badge,
@@ -3314,18 +3710,23 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                 armory_kind = "artifact"
             else:
                 armory_kind = "completed"
+        _CHOICE_SUFFIX = {2: "二选一", 3: "三选一", 4: "四选一", 5: "五选一"}.get(
+            len(raw_armory_choices),
+            "五选一" if armory_kind == "radiant" else "四选一",
+        )
         _ARMORY_UI = {
-            "artifact": ("神器四选一", "神器", "神器强度与天胡直通推荐（未锁阵）"),
-            "radiant": ("光明五选一", "光明装", "光明装强度推荐（未锁阵）"),
-            "completed": ("成装四选一", "成装", "通用强势成装推荐（未锁阵）"),
-            "component": ("散件四选一", "散件", "通用核心散件推荐（未锁阵）"),
+            "artifact": (f"神器{_CHOICE_SUFFIX}", "神器", "神器强度与天胡直通推荐（未锁阵）"),
+            "radiant": (f"光明{_CHOICE_SUFFIX}", "光明装", "光明装强度推荐（未锁阵）"),
+            "completed": (f"成装{_CHOICE_SUFFIX}", "成装", "通用强势成装推荐（未锁阵）"),
+            "component": (f"散件{_CHOICE_SUFFIX}", "散件", "通用核心散件推荐（未锁阵）"),
         }
         badge_title, kind_lbl, unlocked_title = _ARMORY_UI.get(armory_kind, _ARMORY_UI["artifact"])
         stage_lbl = scan.get("stage") or "?"
         hud_badge = f"{badge_title} · {stage_lbl}{stale_tag}"
         active_target_id = str(target_comp) if (target_comp and find_comp(catalog, target_comp)) else None
         art_cmp = compare_armory_choices(
-            catalog, armory_kind, raw_armory_choices, active_target_id, source=source, scan=scan,
+            catalog, armory_kind, raw_armory_choices, active_target_id,
+            source=source, scan=scan, owned_augments=owned_augs,
         )
         art_items = []
         for idx, row in enumerate(art_cmp.get("choices") or [], 1):
@@ -3418,10 +3819,16 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
         scan, catalog, source=source, goal=goal,
         excluded_comps=excluded, allowed_comps=allowed or None, library=library,
     ) if show_slam else []
-    slam_line = (
-        "万能合装：" + f"{slams[0]['name']}({slams[0]['recipe']}) · 适配{slams[0]['comp_count']}套阵"
-        if slams else None
-    )
+    salvage_u = salvage_active_mode(scan, owned_augs)
+    if slams:
+        if salvage_u == "salvage_bin":
+            slam_line = f"✂ 打捞桶·放心先合：{slams[0]['name']}({slams[0]['recipe']}) · 卖打工卡无损拆回"
+        elif salvage_u in ("gwen_scissor", "gwen_encounter"):
+            slam_line = f"✂ 格温打捞术·放心先合：{slams[0]['name']}({slams[0]['recipe']}) · 后续可剪回散件"
+        else:
+            slam_line = "万能合装：" + f"{slams[0]['name']}({slams[0]['recipe']}) · 适配{slams[0]['comp_count']}套阵"
+    else:
+        slam_line = None
 
     # 2) Locked Target Focus Mode
     if target_comp and not force_list:
@@ -3434,12 +3841,24 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                                            owned_augments=owned_augs, excluded_comps=None)
             cand = rec_all["by_id"].get(tid)
             detail, role_gear, units, three_star_ids, sub_bottom, gear_hints, pacing = _build_comp_detail(
-                tid, details, entry, cand, scan, catalog, t_source, is_target=True, slams=None
+                tid, details, entry, cand, scan, catalog, t_source, is_target=True, slams=None,
+                owned_augments=owned_augs,
             )
             roster_scan = scan
             if scan.get('roster_ids'):
                 roster_scan = dict(scan, recap_units=[{'id': uid} for uid in scan['roster_ids']])
-            board_ids = _infer_board_ids(roster_scan)
+            board_ids = _infer_board_ids(roster_scan, preferred_ids={u["id"] for u in units if u.get("id")})
+            stage_num_lk, _ = _parse_stage(stage_str)
+            # In Stages 1-3, players frequently hold bought core roster copies on the bench before fielding them;
+            # include shop-purchased roster units so locked portraits accurately reflect owned bench copies too!
+            owned_roster_ids = set(board_ids)
+            if stage_num_lk is None or stage_num_lk <= 3:
+                for uid, cnt in (scan.get("match_bought_counts") or {}).items():
+                    if uid and isinstance(cnt, int) and cnt >= 1:
+                        owned_roster_ids.add(str(uid))
+                for uid, cnt in (scan.get("stage1_owned_counts") or {}).items():
+                    if uid and isinstance(cnt, int) and cnt >= 1:
+                        owned_roster_ids.add(str(uid))
             three_set = set(three_star_ids)
             unit_stars = _confirmed_unit_stars(scan)
             early_shop_ids = list(detail.get("early_shop_ids") or [])
@@ -3453,7 +3872,7 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                 uid = unit["id"]
                 roster_status.append({
                     **unit,
-                    "owned": uid in board_ids,
+                    "owned": uid in owned_roster_ids,
                     "in_shop": uid in needed_in_shop,
                     "stars": unit_stars.get(uid, 0),
                     "is_three_star": uid in three_set,
@@ -3467,8 +3886,15 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                     shop_hit_labels.append(lbl_name)
             craft_line = ("可立刻合：" + " / ".join(f"{c['name']}({c['recipe']})" for c in gear_hints["craftable_now"][:2])) if gear_hints["craftable_now"] else None
             craft_caution_line = gear_hints.get("craft_caution_line")
+            tempo_slam_line = gear_hints.get("tempo_slam_line") if not craft_line else None
             carousel_lbl = gear_hints.get("carousel_label", "选秀抢")
-            carousel_line = (f"{carousel_lbl}：" + " · ".join(c["name"] for c in gear_hints["carousel_components"][:3])) if gear_hints["carousel_components"] else None
+            carousel_line = (
+                f"{carousel_lbl}："
+                + " · ".join(
+                    f"{c['name']}(立合{c['instant_item']})" if c.get("instant_item") else c["name"]
+                    for c in gear_hints["carousel_components"][:3]
+                )
+            ) if gear_hints["carousel_components"] else None
             reforge_line = gear_hints.get("reforge_line") if show_reforge else None
             if not show_reforge:
                 detail["reforge_line"] = None
@@ -3477,7 +3903,7 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
             owned_cnt = sum(1 for u in roster_status if u["owned"])
             total_cnt = len(roster_status)
             missing_roster = [u["name"] for u in roster_status if not u["owned"]]
-            if board_ids and total_cnt:
+            if owned_roster_ids and total_cnt:
                 roster_progress_line = (
                     f"成型 {owned_cnt}/{total_cnt} · 缺：" + " / ".join(missing_roster[:4])
                     + ("…" if len(missing_roster) > 4 else "")
@@ -3493,8 +3919,7 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
             # 2) If holding an emblem that matches the locked comp's traits (and not yet late-formed),
             #    show in-comp placement guidance instead of "pivot".
             # 3) Suppress unrelated emblems and late-formed Stage 5+ / >=75% roster emblem pivot noise.
-            stage_num_lk, _ = _parse_stage(stage_str)
-            comp_ratio = (owned_cnt / total_cnt) if (board_ids and total_cnt) else 0.0
+            comp_ratio = (owned_cnt / total_cnt) if (owned_roster_ids and total_cnt) else 0.0
             is_late_formed = (stage_num_lk is not None and stage_num_lk >= 5) or (comp_ratio >= 0.75)
             locked_spat_line = gear_hints.get("spat_pan_line")
             lk_emb_line = build_held_emblem_advice(
@@ -3545,9 +3970,9 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
             sera_alert = (detail.get("tempo_plan") or {}).get("seraphine_alert") if (show_seraphine and not sera_unlocked) else None
             eff_pacing = pacing if show_pacing else None
             eff_tempo = (detail.get("tempo_plan") or {}).get("compact") if show_pacing else None
-            sig = ("locked", tid, hud_badge, in_combat, tuple((u["id"], u["owned"], u["in_shop"]) for u in roster_status),
+            sig = ("locked", tid, hud_badge, in_combat, tuple((u["id"], u["owned"], u["in_shop"], u.get("stars", 0)) for u in roster_status),
                    tuple((s["slot"], s["id"], s.get("style")) for s in shop_slots),
-                   craft_line, craft_caution_line, carousel_line, reforge_line, missing_gear_line, roster_progress_line,
+                   craft_line, craft_caution_line, tempo_slam_line, carousel_line, reforge_line, missing_gear_line, roster_progress_line,
                    locked_emblem_line, locked_artifact_line, unlocked_sig,
                    eff_pacing, eff_tempo, owned_aug_line,
                    tuple((c["id"], len(c["switch_choices"])) for c in owned_augment_chips),
@@ -3564,12 +3989,12 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                 "hud_badge": hud_badge,
                 "roster": roster_status,
                 "roster_progress_line": roster_progress_line,
-                "has_board_evidence": bool(board_ids),
+                "has_board_evidence": bool(owned_roster_ids),
                 "in_combat": in_combat,
                 "shop_line": shop_line,
                 "craft_line": craft_line,
                 "craft_caution_line": craft_caution_line,
-                "slam_line": None,
+                "slam_line": tempo_slam_line,
                 "carousel_line": carousel_line,
                 "reforge_line": reforge_line,
                 "emblem_line": locked_emblem_line,
@@ -3624,7 +4049,7 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
         is_target = bool(target_comp and str(target_comp) == str(cid))
         detail, role_gear, units, three_star_ids, sub_bottom, gear_hints, pacing = _build_comp_detail(
             cid, details, entry, cand, scan, catalog, cand_source, is_target=is_target,
-            slams=None if is_target else slams,
+            slams=None if is_target else slams, owned_augments=owned_augs,
         )
         if not show_reforge:
             detail["reforge_line"] = None
@@ -3635,7 +4060,10 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                 top_craft_line = "可立刻合：" + " / ".join(f"{c['name']}({c['recipe']})" for c in gear_hints["craftable_now"][:2])
             if gear_hints["carousel_components"]:
                 c_lbl = gear_hints.get("carousel_label", "选秀抢")
-                top_carousel_line = f"{c_lbl}：" + " · ".join(c["name"] for c in gear_hints["carousel_components"][:3])
+                top_carousel_line = f"{c_lbl}：" + " · ".join(
+                    f"{c['name']}(立合{c['instant_item']})" if c.get("instant_item") else c["name"]
+                    for c in gear_hints["carousel_components"][:3]
+                )
             top_reforge_line = gear_hints.get("reforge_line") if show_reforge else None
 
         priority_ids = [group["unit"]["id"] for _, group in role_gear if group.get("unit")]

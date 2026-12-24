@@ -478,12 +478,39 @@ class QtSchemeBTests(unittest.TestCase):
                 self.assertEqual(win.owned_augments, [])
                 self.assertEqual(win.last_board_scan.get("stage"), "1-2")
 
-                # New TFT game window handle (HWND change) immediately unlocks previous match's locked comp
+                # Mid-match HWND change (fullscreen toggle / reconnect at 3-1 -> 3-2) preserves locked comp!
                 win.set_target_comp(first_comp)
+                win.last_board_scan["stage"] = "3-1"
+                win.last_board_scan["level"] = 5
                 win._last_game_hwnd = 11111
                 win._handle_game_window_change(22222)
-                self.assertIsNone(win.state.target_comp)
                 self.assertEqual(win._last_game_hwnd, 22222)
+                self.assertTrue(win._pending_new_hwnd)
+                win._apply_board_scan(
+                    {
+                        "stage": "3-2", "level": 5, "gold": 25,
+                        "traits": [], "equipped_items": [], "inventory_items": [],
+                        "inventory_components": {}, "recap_units": [], "shop_units": [None] * 5,
+                        "elapsed_ms": 80.0,
+                    },
+                    cat, restore=False, trigger="auto",
+                )
+                self.assertEqual(win.state.target_comp, first_comp)
+                self.assertFalse(win._pending_new_hwnd)
+
+                # New TFT game window handle (HWND change) followed by Stage 1-1 unlocks previous match's locked comp
+                win._handle_game_window_change(33333)
+                win._apply_board_scan(
+                    {
+                        "stage": "1-1", "level": 1, "gold": 0,
+                        "traits": [], "equipped_items": [], "inventory_items": [],
+                        "inventory_components": {}, "recap_units": [], "shop_units": [None] * 5,
+                        "elapsed_ms": 80.0,
+                    },
+                    cat, restore=False, trigger="auto",
+                )
+                self.assertIsNone(win.state.target_comp)
+                self.assertEqual(win._last_game_hwnd, 33333)
 
                 # Returning from post-game lobby gap into Stage 1-1 also unlocks previous locked comp
                 win.set_target_comp(first_comp)

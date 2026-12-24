@@ -297,21 +297,38 @@ class SegmentedSwitch(QFrame):
 class ChampionPortrait(QWidget):
     """Rounded champion portrait with cost border, ★★★ gradient bar, and focus-mode shop/owned badges."""
 
-    def __init__(self, unit, icon_cache, *, size=40, is_star=False, owned=False,
-                 in_shop=False, dim=False, show_name=False, parent=None):
+    def __init__(self, unit, icon_cache, *, size=40, is_star=False, stars=0, owned=False,
+                 in_shop=False, dim=False, show_name=False, on_click=None, parent=None):
         super().__init__(parent)
         self.unit = unit
         self.size_px = size
         self.is_star = is_star
+        self.stars = int(stars or 0)
         self.owned = owned
         self.in_shop = in_shop
         self.dim = dim
         self.show_name = show_name
+        self._on_click = on_click
         self.pixmap = icon_cache.get(unit.get("id"), size - 4, item=False, dim=dim, radius=max(4, size // 5)) if icon_cache else None
         w = size + (8 if show_name else 0)
         h = size + (16 if show_name else 0)
         self.setFixedSize(w, h)
-        self.setToolTip(ui_text(unit.get("name", "")))
+        base_tip = ui_text(unit.get("name", ""))
+        if on_click:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            target_lbl = "三星" if is_star else "二星"
+            done_now = (self.stars >= 3) if is_star else (self.stars >= 2)
+            state_lbl = f"已标记{target_lbl}（商店停亮）· 单击恢复高亮" if done_now else f"单击快速标记已{target_lbl}（立即停止商店高亮）"
+            self.setToolTip(ui_text(f"{base_tip}\n{state_lbl}"))
+        else:
+            self.setToolTip(base_tip)
+
+    def mousePressEvent(self, event):
+        if self._on_click and event.button() == Qt.MouseButton.LeftButton:
+            self._on_click()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -346,7 +363,8 @@ class ChampionPortrait(QWidget):
             painter.setFont(qfont(8, True))
             painter.drawText(outer, Qt.AlignmentFlag.AlignCenter, ui_text(self.unit.get("name") or "?")[:2])
 
-        if self.is_star:
+        show_star_bar = self.is_star or self.stars >= 2
+        if show_star_bar:
             fade = QLinearGradient(0, s - 16, 0, s - 1)
             fade.setColorAt(0.0, QColor(8, 10, 14, 0))
             fade.setColorAt(1.0, QColor(8, 10, 14, 235))
@@ -355,9 +373,17 @@ class ChampionPortrait(QWidget):
             painter.save()
             painter.setClipPath(clip)
             painter.fillRect(QRectF(x0 + 2, s - 15, s - 4, 14), QBrush(fade))
-            painter.setPen(QColor(GOLD_BRIGHT_HEX))
+            if self.stars >= 3:
+                star_txt, star_col = "★★★", "#F3D58D"
+            elif self.stars >= 2 and not self.is_star:
+                star_txt, star_col = "★★", "#DCE8F8"
+            elif self.is_star:
+                star_txt, star_col = "★★★", GOLD_BRIGHT_HEX
+            else:
+                star_txt, star_col = "★★", "#DCE8F8"
+            painter.setPen(QColor(star_col))
             painter.setFont(qfont(6, True))
-            painter.drawText(QRectF(x0 + 2, s - 13, s - 4, 11), Qt.AlignmentFlag.AlignCenter, "★★★")
+            painter.drawText(QRectF(x0 + 2, s - 13, s - 4, 11), Qt.AlignmentFlag.AlignCenter, star_txt)
             painter.restore()
 
         painter.setPen(QPen(border_color, bw))

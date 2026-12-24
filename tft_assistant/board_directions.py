@@ -3,7 +3,8 @@ from collections import Counter, deque
 import time
 
 from .comp_library import CompLibrary, _group_damage_type, core_gear
-from .lookup import _analyze_augment
+from .lookup import _analyze_augment, hero_augment_unlock
+from .s19_mechanics import COLLAB_TRAIT_ID, infer_board_units_from_traits, load_s19_mechanics
 from .visual_attributes import base_item_id
 
 
@@ -177,6 +178,14 @@ class BoardScanStabilizer:
         self._match_equipped: dict[str, tuple[int, float]] = {}
         # Match-level persistence for confirmed board unit star levels (uid -> highest confirmed stars >= 2)
         self._match_unit_stars: dict[str, int] = {}
+        # Match-level persistence for last confirmed recap units (preserved across rounds when player
+        # closes the right-side Damage Recap panel, automatically pruned if unit's traits vanish).
+        self._match_recap_units: dict[str, dict] = {}
+        # Match-level persistence for player HP & monotonic level (carried across dimmed/occluded frames)
+        self._match_hp: int | None = None
+        self._match_level: int | None = None
+        # Match-level persistence for Gwen Scissors opening encounter
+        self._gwen_salvage_encounter: bool = False
         # Latch combat phase per round so tail-end deaths never flicker back into prep dimming mid-round
         self._combat_stage: str | None = None
 
@@ -186,6 +195,10 @@ class BoardScanStabilizer:
         self._match_equipped.clear()
         self._rageblade_count = 0
         self._match_unit_stars.clear()
+        self._match_recap_units.clear()
+        self._match_hp = None
+        self._match_level = None
+        self._gwen_salvage_encounter = False
         self._combat_stage = None
 
     def stabilize(self, scan: dict, now_ts: float | None = None) -> dict:
@@ -202,33 +215,72 @@ class BoardScanStabilizer:
         out = dict(scan)
         recent = [frame for _, frame in self._frames]
 
-        # 1. Carry forward transient missing HUD stage/level/gold on single bad OCR frames
-        for key in ("stage", "level", "gold"):
+        # 1. Carry forward transient missing HUD stage/level/gold/hp on single bad OCR or dimmed frames,
+        #    and enforce monotonic level within a match (prevents popup occlusion from dropping Lv5 -> Lv1).
+        for key in ("stage", "level", "gold", "hp"):
             if out.get(key) is None:
                 for prev in reversed(recent):
                     if prev.get(key) is not None:
                         out[key] = prev[key]
                         break
+        cur_lv = out.get("level")
+        if isinstance(cur_lv, int) and 1 <= cur_lv <= 11:
+            if self._match_level is not None and cur_lv < self._match_level:
+                out["level"] = self._match_level
+            else:
+                self._match_level = cur_lv
+        elif cur_lv is None and self._match_level is not None:
+            out["level"] = self._match_level
+        cur_hp = out.get("hp")
+        if isinstance(cur_hp, int) and 1 <= cur_hp <= 100:
+            self._match_hp = cur_hp
+        elif cur_hp is None and self._match_hp is not None:
+            out["hp"] = self._match_hp
+
+        if out.get("gwen_salvage_encounter"):
+            self._gwen_salvage_encounter = True
+        elif self._gwen_salvage_encounter:
+            out["gwen_salvage_encounter"] = True
+        if not out.get("has_salvager") and recent:
+            if any(prev.get("has_salvager") for prev in recent[-2:]):
+                out["has_salvager"] = True
 
         # 2. Match-persistent equipped completed items: combat/carousel/VFX hide icons often,
         #    while crafted completed items almost never disappear until a new match starts.
+        #    However, if a player uses a Magnetic Remover / sells a unit and the completed item
+        #    reappears on the item bench (inventory_items), deduct it so it is never double-counted!
         cur_eq = Counter(out.get("equipped_items") or [])
         cur_bench_eq = Counter(out.get("bench_equipped_items") or [])
+        cur_inv_finished = Counter(
+            k for k in (out.get("inventory_items") or []) if k and "Component_" not in k
+        )
         cur_finished_eq = Counter({k: v for k, v in (cur_eq + cur_bench_eq).items() if "Component_" not in k})
+        for item_id, inv_cnt in cur_inv_finished.items():
+            if inv_cnt > 0 and item_id in self._match_equipped:
+                saved_cnt, seen_ts = self._match_equipped[item_id]
+                live_cnt = cur_finished_eq.get(item_id, 0)
+                if live_cnt < saved_cnt:
+                    adj = max(live_cnt, saved_cnt - inv_cnt)
+                    if adj <= 0:
+                        del self._match_equipped[item_id]
+                    else:
+                        self._match_equipped[item_id] = (adj, seen_ts)
         for item_id, cnt in cur_finished_eq.items():
             prev_cnt, _ = self._match_equipped.get(item_id, (0, 0.0))
             self._match_equipped[item_id] = (max(prev_cnt, cnt), ts)
         merged_eq = Counter(cur_eq)
         for item_id, (saved_cnt, _) in self._match_equipped.items():
-            already = merged_eq[item_id] + cur_bench_eq[item_id]
+            already = merged_eq[item_id] + cur_bench_eq[item_id] + cur_inv_finished[item_id]
             if saved_cnt > already:
                 merged_eq[item_id] += (saved_cnt - already)
-        # Also carry forward any short-window equipped components (e.g., single slam component on a unit)
+        # Also carry forward any short-window equipped components (never re-add completed items now on the item bench!)
         if recent:
             for prev in recent[-2:]:
                 prev_eq = Counter(prev.get("equipped_items") or [])
                 if prev_eq.total() > cur_eq.total():
                     for item, cnt in prev_eq.items():
+                        if cur_inv_finished.get(item, 0) > 0:
+                            continue
                         if cnt > merged_eq[item]:
                             merged_eq[item] = cnt
         if self.remember_rageblade:
@@ -276,7 +328,8 @@ class BoardScanStabilizer:
             out["in_combat"] = False
 
         # 3. Board recap units anti-occlusion: during combat never drop previously seen units as they die;
-        #    during prep preserve last confirmed units when panel flickers completely empty.
+        #    during prep preserve last confirmed units when panel flickers empty or player switches to leaderboard,
+        #    pruning any cached unit whose traits have vanished from the current left rail.
         cur_recap = list(out.get("recap_units") or [])
         if out.get("in_combat"):
             merged_recap = {u["id"]: u for u in cur_recap if isinstance(u, dict) and u.get("id")}
@@ -287,10 +340,56 @@ class BoardScanStabilizer:
             if merged_recap:
                 out["recap_units"] = list(merged_recap.values())
         elif not cur_recap:
+            restored = None
             for prev in reversed(recent):
                 if prev.get("recap_units"):
-                    out["recap_units"] = list(prev["recap_units"])
+                    restored = list(prev["recap_units"])
                     break
+            if restored is None and self._match_recap_units:
+                restored = list(self._match_recap_units.values())
+            if restored:
+                cur_trait_ids = {
+                    t.get("id") for t in (out.get("traits") or ())
+                    if isinstance(t, dict) and t.get("id")
+                }
+                if cur_trait_ids:
+                    mech = load_s19_mechanics()
+                    champs_meta = mech.get("champions") or {}
+                    t_meta = mech.get("traits") or {}
+                    overflow_possible = len(cur_trait_ids) >= 8
+                    kept = []
+                    for u in restored:
+                        uid = u.get("id") if isinstance(u, dict) else None
+                        if not uid:
+                            continue
+                        ct = [
+                            t for t in ((champs_meta.get(uid) or {}).get("traits") or ())
+                            if t in t_meta and t != COLLAB_TRAIT_ID
+                        ]
+                        if not ct:
+                            kept.append(u)
+                        elif overflow_possible:
+                            if any(t in cur_trait_ids for t in ct):
+                                kept.append(u)
+                        else:
+                            if all(t in cur_trait_ids for t in ct):
+                                kept.append(u)
+                    if kept:
+                        out["recap_units"] = kept
+                else:
+                    out["recap_units"] = restored
+
+        # Update match-level recap unit snapshot whenever the right-side Recap panel actually yields units.
+        # Guard against a 1-2 unit partial early-combat damage tick overwriting a full 7-9 unit board snapshot!
+        if cur_recap:
+            if out.get("in_combat") or (len(self._match_recap_units) >= 4 and len(cur_recap) <= 2):
+                for u in (out.get("recap_units") or cur_recap):
+                    if isinstance(u, dict) and u.get("id"):
+                        self._match_recap_units[u["id"]] = dict(u)
+            else:
+                self._match_recap_units = {
+                    u["id"]: dict(u) for u in cur_recap if isinstance(u, dict) and u.get("id")
+                }
 
         # TW damage panel may only appear once per round. Keep raw observations
         # for the locked roster only, separate from strategy and star tracking.
@@ -332,16 +431,32 @@ class BoardScanStabilizer:
                 out["recap_units"] = patched_recap
             out["unit_stars"] = dict(self._match_unit_stars)
 
-        # 4. Left traits anti-occlusion: if a frame drops >=2 traits abruptly (<12s), merge recent active traits
+        # 4. Left traits anti-occlusion: if a frame drops >=2 traits abruptly (<12s), merge recent active traits;
+        #    if all visible active traits still match the prior frame (e.g. item-hover tooltip covering bottom grey
+        #    traits), also preserve the occluded bottom grey traits so board inference doesn't flicker to 0!
         cur_traits = list(out.get("traits") or [])
         if recent:
             prev_ts, prev_frame = self._frames[-1]
             prev_traits = list(prev_frame.get("traits") or [])
             if (ts - prev_ts) <= 12.0 and len(prev_traits) >= len(cur_traits) + 2:
                 by_id = {t["id"]: t for t in cur_traits if t.get("id")}
+                cur_active_sig = {
+                    t["id"]: int(t.get("count") or 0)
+                    for t in cur_traits
+                    if t.get("id") and t.get("active")
+                }
+                prev_active_sig = {
+                    t["id"]: int(t.get("count") or 0)
+                    for t in prev_traits
+                    if t.get("id") and t.get("active")
+                }
+                tooltip_occluded = bool(
+                    cur_active_sig
+                    and all(prev_active_sig.get(tid) == cnt for tid, cnt in cur_active_sig.items())
+                )
                 for t in prev_traits:
                     tid = t.get("id")
-                    if tid and tid not in by_id and t.get("active"):
+                    if tid and tid not in by_id and (t.get("active") or tooltip_occluded):
                         by_id[tid] = t
                 out["traits"] = list(by_id.values())
 
@@ -476,6 +591,56 @@ def recommend_directions(scan, catalog, source="metatft", goal="win", limit=5,
     held_artifacts = [iid for iid in finished if is_artifact_item(iid)]
     art_stats = artifact_stats_table(catalog) if held_artifacts else None
     board = {unit["id"] for unit in scan.get("recap_units", []) if unit.get("id")}
+    # Include confirmed/inferred starred units (e.g. 2★ Jax bought from shop) and Stage 1-2 pairs!
+    unit_stars: dict[str, int] = {}
+    for uid, st in (scan.get("unit_stars") or {}).items():
+        if uid and isinstance(st, int) and st >= 1:
+            unit_stars[str(uid)] = max(unit_stars.get(str(uid), 0), st)
+    for u in (scan.get("recap_units") or ()):
+        if isinstance(u, dict) and u.get("id") and u.get("stars_known") and isinstance(u.get("stars"), int):
+            unit_stars[str(u["id"])] = max(unit_stars.get(str(u["id"]), 0), int(u["stars"]))
+    for uid, st in (scan.get("manual_unit_stars") or {}).items():
+        if uid and isinstance(st, int) and st >= 1:
+            unit_stars[str(uid)] = int(st)
+    stage1_owned = {
+        str(uid): int(cnt) for uid, cnt in (scan.get("stage1_owned_counts") or {}).items()
+        if uid and isinstance(cnt, int) and cnt >= 1
+    }
+    match_bought = {
+        str(uid): int(cnt) for uid, cnt in (scan.get("match_bought_counts") or {}).items()
+        if uid and isinstance(cnt, int) and cnt >= 1
+    }
+    stage_pre = str(scan.get("stage") or "").split("-")[0]
+    stage_num_pre = int(stage_pre) if stage_pre.isdigit() else None
+    early_bought_counts = dict(stage1_owned)
+    if stage_num_pre is None or stage_num_pre <= 3:
+        for uid, cnt in match_bought.items():
+            early_bought_counts[uid] = max(early_bought_counts.get(uid, 0), cnt)
+    for uid, st in unit_stars.items():
+        if st >= 2:
+            board.add(uid)
+    for uid, cnt in early_bought_counts.items():
+        if cnt >= 2:
+            board.add(uid)
+            if cnt >= 3:
+                unit_stars[uid] = max(unit_stars.get(uid, 0), 2)
+        elif (stage_num_pre is None or stage_num_pre <= 3) and cnt >= 1:
+            # In Stages 1-3, even a single shop-bought 2-3 cost unit sitting on bench is real direction evidence.
+            c_cost = int((catalog.entities.get("champions") or {}).get(uid, {}).get("cost") or 1)
+            if c_cost >= 2:
+                board.add(uid)
+    # Enrich board with 100%-certain trait-deduced champions when Damage Recap panel is closed or partial.
+    if scan.get("traits"):
+        inferred_res = infer_board_units_from_traits(
+            scan.get("traits"),
+            level=scan.get("level"),
+            seed_units=board,
+            bought_units=set(early_bought_counts),
+            unlocked_units=set(scan.get("unlocked_units") or ()),
+            equipped_items=list(scan.get("equipped_items") or ()) + list(scan.get("inventory_items") or ()),
+        )
+        board |= set(inferred_res.get("certain") or ())
+    stage1_owned = early_bought_counts
     shop = {key for key in scan.get("shop_units", []) if key}
     traits = {trait.get("name") or catalog.name(trait["id"]): 1.0 if trait.get("active") else .35
               for trait in scan.get("traits", [])}
@@ -493,6 +658,19 @@ def recommend_directions(scan, catalog, source="metatft", goal="win", limit=5,
 
     excluded = {str(cid) for cid in (excluded_comps or ()) if cid}
     allowed = {str(cid) for cid in (allowed_comps or ()) if cid}
+    # Safety net: if player intentionally picked a Hero Augment whose exclusive comp is outside their Comp Pool,
+    # temporarily unblock that unlocked comp so they never have to Alt-Tab mid-game to reconfigure their pool!
+    if allowed and augments:
+        for aid in augments:
+            u_info = hero_augment_unlock(catalog, aid)
+            if u_info and u_info.get("id"):
+                allowed.add(str(u_info["id"]))
+                # Also allow matching MetaTFT comp if the player is on MetaTFT source
+                u_unit = str(u_info.get("unit") or "")
+                if u_unit:
+                    for e in entries:
+                        if u_unit in str(e.get("name") or "") and str(e.get("id")) not in excluded:
+                            allowed.add(str(e["id"]))
     lib_by_id = {str(e["id"]): library for e in entries}
     if source != "custom" and any(cid.startswith("custom:") for cid in allowed):
         try:
@@ -614,7 +792,24 @@ def recommend_directions(scan, catalog, source="metatft", goal="win", limit=5,
             artifact_comp_bonus(catalog, held_artifacts, entry_lib.details(key), stats_table=art_stats)
             if held_artifacts else (0.0, [])
         )
-        effective_fit = min(1.0, fit + aug_bonus + min(0.22, aug_synergy_pts) + emblem_bonus + art_bonus)
+        # Early/mid 2★ reroll main-carry jackpot bonus (e.g. natural 2★ Jax / Kennen / Seraphine in Stage 2-3!)
+        reroll_star_bonus = 0.0
+        reroll_star_reason = None
+        if (is_low_reroll or is_mid_reroll) and carry and (stage_num is None or stage_num <= 4):
+            c_stars = unit_stars.get(carry, 0)
+            if c_stars >= 3:
+                reroll_star_bonus = 0.24
+                reroll_star_reason = f"★ 已追出三星主C {catalog.name(carry)}（天胡锁阵信号）"
+            elif c_stars >= 2:
+                reroll_star_bonus = 0.16 if is_low_reroll else 0.12
+                reroll_star_reason = f"★ 已持有二星主C {catalog.name(carry)}（天胡赌狗信号）"
+            elif is_low_reroll and stage1_owned.get(carry, 0) >= 2:
+                reroll_star_bonus = 0.06
+                reroll_star_reason = f"开局已有 {catalog.name(carry)} 对子"
+        effective_fit = min(
+            1.0,
+            fit + aug_bonus + min(0.22, aug_synergy_pts) + emblem_bonus + art_bonus + reroll_star_bonus,
+        )
         # Never let a 0-card reroll comp float into Top 3 without seeing its core carry.
         if is_low_reroll and not carry_seen and matched_total == 0:
             effective_fit = round(effective_fit * .80, 6)
@@ -634,6 +829,8 @@ def recommend_directions(scan, catalog, source="metatft", goal="win", limit=5,
             goal_tie = max(0.0, min(1.0, (8.0 - avg_placement) / 5.0)) if avg_placement < 9.0 else float(strength)
         score = round(100.0 * effective_fit + 0.40 * goal_tie + 0.05 * float(strength), 4)
         reasons = []
+        if reroll_star_reason:
+            reasons.append(reroll_star_reason)
         if art_reasons:
             reasons.extend(art_reasons[:2])
         if matched_emblems:
