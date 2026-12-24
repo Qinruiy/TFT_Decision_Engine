@@ -14,7 +14,10 @@ from tft_assistant.augment_pillar import _crop_glyph_square
 @pytest.fixture
 def scanner(monkeypatch):
     monkeypatch.setenv('TDE_TW', '1')
-    return FastBoardScanner(DataStore().load())
+    catalog = DataStore().load()
+    from scripts.offline_assets import ensure_offline_assets
+    ensure_offline_assets(catalog)
+    return FastBoardScanner(catalog)
 
 
 def test_plus_icon_download_and_cache(tmp_path, monkeypatch):

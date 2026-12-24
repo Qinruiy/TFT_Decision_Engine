@@ -10,6 +10,8 @@ BLADE = 'DA_GuinsoosRageblade'
 def test_shifted_blades_and_other_items(monkeypatch):
     monkeypatch.setenv('TDE_TW', '1')
     catalog = DataStore().load()
+    from scripts.offline_assets import ensure_offline_assets
+    ensure_offline_assets(catalog)
     assert catalog.resolve('鬼索之刃', 'items') == BLADE
     icons = ItemIcons(catalog)
     templates = dict(icons.templates)

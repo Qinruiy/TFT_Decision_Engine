@@ -30,6 +30,8 @@ class ArtifactIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.catalog = DataStore().load()
+        from scripts.offline_assets import ensure_offline_assets
+        ensure_offline_assets(cls.catalog)
         cls.mt = CompLibrary(cls.catalog, "metatft")
 
     def test_all_32_s19_artifacts_have_real_stats_and_profiles(self):

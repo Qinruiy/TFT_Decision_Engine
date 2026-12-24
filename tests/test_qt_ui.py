@@ -34,6 +34,15 @@ class QtSchemeBTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.qapp = _ensure_qapp()
+        from tft_assistant.data import DataStore
+        from scripts.offline_assets import ensure_offline_assets
+        ensure_offline_assets(DataStore().load())
+        cls._daily_patch = patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False)
+        cls._daily_patch.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._daily_patch.stop()
 
     def test_main_window_f7_overlay_locked_focus_pin_mini_board_and_dialogs(self):
         with patch("tft_assistant.qt_ui.overlay.load_overlay_prefs", return_value=dict(DEFAULT_OVERLAY_PREFS)), \
@@ -42,6 +51,8 @@ class QtSchemeBTests(unittest.TestCase):
              patch.object(QtApp, "save_strategy"), \
              patch("tft_assistant.capture.is_foreground", return_value=True):
             win = QtApp(start_hotkeys=False)
+            win._auto_timer.stop()
+            win._shop_timer.stop()
             win.state.target_comp = None
             try:
                 self.assertIsNotNone(win.catalog)
@@ -77,7 +88,6 @@ class QtSchemeBTests(unittest.TestCase):
                 # Auto board scan (5s) defaults to enabled on startup
                 self.assertTrue(win.auto_board_scan)
                 self.assertTrue(win.quick_lookup.auto_scan_toggle.isChecked())
-                win._auto_timer.stop()
 
                 # Simulate active game window + board scan -> Top 3 -> Locked Focus -> Pin Detail + Mini Hex Board
                 win.windows = [capture.Window(1, "TFT", 2560, 1369)]

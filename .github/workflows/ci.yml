@@ -35,59 +35,45 @@ jobs:
           cache: "pip"
 
       - name: Install runtime dependencies and pytest
+        id: install
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Prepare and validate offline icon cache (champions, items, augments)
+      - name: Prepare and validate offline icon fixtures (champions, items, augments)
+        id: offline_icons
         shell: pwsh
         run: |
-          $script = @'
-          import hashlib
-          from PIL import Image
-          from tft_assistant.augment_pillar import augment_icon_directory, fetch_augment_icons
-          from tft_assistant.data import DATA, DataStore
-          from tft_assistant.unit_identity import fetch_portraits, reference_directory
-          from tft_assistant.visual_attributes import fetch_items, item_directory
-
-          cat = DataStore().load()
-          print(f"Loaded repo catalog snapshot: S{cat.season} patch={cat.patch} ddragon={cat.version}")
-
-          roots = DATA / "assets"
-          specs = [
-              ("champions", roots / "champions", cat.entities["champions"],
-               lambda root: fetch_portraits(cat, root), reference_directory(cat, roots / "champions")),
-              ("items", roots / "items", cat.entities["items"],
-               lambda root: fetch_items(cat, root), item_directory(cat, roots / "items")),
-              ("augments", roots / "augments", cat.entities.get("augments") or {},
-               lambda root: fetch_augment_icons(cat, root), augment_icon_directory(cat, roots / "augments")),
-          ]
-
-          failures = []
-          for name, root, entries, fetch, folder in specs:
-              fetched = fetch(root)
-              missing = []
-              for identifier in entries:
-                  path = folder / (hashlib.sha256(identifier.encode()).hexdigest()[:20] + ".png")
-                  try:
-                      with Image.open(path) as image:
-                          image.verify()
-                  except (OSError, ValueError):
-                      missing.append(identifier)
-              print(f"Offline icons {name}: fetched={fetched}/{len(entries)} missing={len(missing)} dir={folder.name}")
-              if fetched < len(entries) or missing:
-                  failures.append(f"{name} fetched={fetched}/{len(entries)} missing={len(missing)}")
-
-          if failures:
-              raise SystemExit("Offline icon cache incomplete: " + "; ".join(failures))
-          '@
-          python -B -c $script
+          python -B scripts/offline_assets.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run full unittest suite (offline)
+        id: unittest
+        if: always()
         shell: bash
-        run: python -B -m unittest discover -s tests
+        run: |
+          rc=0
+          python -B -m unittest discover -s tests || rc=$?
+          echo "unittest_exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
 
       - name: Run TW pytest subset (offline)
+        id: tw_pytest
+        if: always()
         shell: bash
-        run: python -m pytest -q -p no:cacheprovider tests/test_tw*.py
+        run: |
+          rc=0
+          python -m pytest -q -p no:cacheprovider tests/test_tw*.py || rc=$?
+          echo "tw_pytest_exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
+
+      - name: Report both test suite results
+        if: always()
+        shell: bash
+        run: |
+          echo "unittest=${{ steps.unittest.outcome }} tw_pytest=${{ steps.tw_pytest.outcome }}"
+          if [ "${{ steps.unittest.outcome }}" != "success" ] || [ "${{ steps.tw_pytest.outcome }}" != "success" ]; then
+            echo "One or more test suites failed or did not run."
+            exit 1
+          fi

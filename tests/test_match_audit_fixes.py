@@ -28,6 +28,14 @@ class MatchAuditRegressionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.catalog = DataStore().load()
+        from scripts.offline_assets import ensure_offline_assets
+        ensure_offline_assets(cls.catalog)
+        cls._daily_patch = patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False)
+        cls._daily_patch.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._daily_patch.stop()
 
     def test_4_2_money_monsoon_beats_radiant_rascal_when_zero_econ_fast8_9(self):
         # 0 econ augments owned, locked Classical Thresh (fast8/9), Lv7 at 4-2 -> 摇钱树 should beat 光明无赖
