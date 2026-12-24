@@ -1991,6 +1991,17 @@ class QtApp(QMainWindow):
         return out
 
     def _apply_board_scan(self, scan, catalog, restore, trigger):
+        if self._should_skip_board_scan_frame(scan, trigger):
+            return
+        self._update_match_progress_from_scan(scan)
+        stabilized, elapsed = self._stabilize_board_scan(scan, trigger)
+        if stabilized.get("augment_choices"):
+            self._apply_augment_scan(stabilized, catalog, restore, trigger, elapsed)
+            return
+        self._resolve_pending_augment_choice(stabilized)
+        self._finalize_board_scan(stabilized, catalog, restore, elapsed, trigger)
+
+    def _should_skip_board_scan_frame(self, scan, trigger):
         # 1) Loading-screen / lobby empty frame backoff (avoid wasting CPU & polluting logs)
         if trigger == "auto" and _is_empty_lobby_frame(scan):
             self._empty_scan_streak += 1
@@ -1998,7 +2009,7 @@ class QtApp(QMainWindow):
                 self._saw_lobby_gap = True
                 debug.record("board.idle_frame_skipped", streak=self._empty_scan_streak,
                              elapsed_ms=scan.get("elapsed_ms", 0))
-                return
+                return True
         else:
             self._empty_scan_streak = 0
 
@@ -2012,9 +2023,12 @@ class QtApp(QMainWindow):
                     stage=scan.get("stage"),
                     traits=[t.get("name") for t in (scan.get("traits") or ()) if t.get("active")],
                 )
-                return
+                return True
         self._pending_scout_ts = 0.0
 
+        return False
+
+    def _update_match_progress_from_scan(self, scan):
         prev_ref = dict(self.last_board_scan or {})
         if self._match_peak_stage is not None:
             cur_prev = _parse_stage_tuple(prev_ref.get("stage"))
@@ -2082,6 +2096,8 @@ class QtApp(QMainWindow):
         if isinstance(lv_val, int) and (self._match_peak_level is None or lv_val > self._match_peak_level):
             self._match_peak_level = lv_val
         self.detected_layout = "pvp"
+
+    def _stabilize_board_scan(self, scan, trigger):
         # Stabilize combat-VFX occlusions on live/auto scans while keeping augment & shop fresh
         crop = scan.pop('_jev_crop', None)
         live = scan.pop('_jev_live', False)
@@ -2107,79 +2123,83 @@ class QtApp(QMainWindow):
         self.last_board_scan = stabilized
         self.last_board_scan_time = time.monotonic()
         elapsed = stabilized.get("elapsed_ms", 0)
-        if stabilized.get("augment_choices"):
-            stage = stabilized.get("stage")
-            choices = list(stabilized["augment_choices"])
-            self._recent_modal_choices.update(c for c in choices if c)
-            is_new_sess = (self._active_aug_session is None or self._active_aug_session.get("stage") != stage)
-            # Preserve a previously confirmed slot when hovering a card enlarges/occludes its title
-            # into a transient blank reading (never blocks real rerolls where a new ID or reroll click occurs).
-            if not is_new_sess:
-                prev_choices = list(self._active_aug_session.get("choices") or [])
-                last_rr = float(self._active_aug_session.get("last_reroll_click_ts") or 0.0)
-                if len(prev_choices) == len(choices) and (time.monotonic() - last_rr) > 3.0:
-                    merged_choices = []
-                    for prev_c, cur_c in zip(prev_choices, choices):
-                        merged_choices.append(cur_c or prev_c)
-                    if merged_choices != choices:
-                        choices = merged_choices
-                        stabilized["augment_choices"] = list(choices)
-            # If the augment modal re-opens on the SAME stage shortly after an auto-capture, the player had
-            # merely clicked "Hide Augments" to inspect the board — roll back that premature capture!
-            if is_new_sess and isinstance(self._last_auto_aug_round, dict):
-                prev_round = self._last_auto_aug_round
-                if (
-                    prev_round.get("stage") == stage
-                    and (time.monotonic() - float(prev_round.get("ts") or 0.0)) <= 35.0
-                ):
-                    premature_id = prev_round.get("picked")
-                    if premature_id and premature_id in self.owned_augments:
-                        self.owned_augments.remove(premature_id)
-                        self.state.augments = list(self.owned_augments)
-                        self._save_active_match_state()
-                        debug.record("augment.hide_modal_rollback", rolled_back=premature_id, stage=stage)
-                    self._last_auto_aug_round = None
-            rerolled = (not is_new_sess and list(self._active_aug_session.get("choices") or []) != choices)
-            if is_new_sess or rerolled:
-                self._pending_aug_pick = None
-                self._pillar_confirm_votes.clear()
-                try:
-                    # Flush stale Win32 GetAsyncKeyState bit-0 before listening for the actual augment pick click.
-                    ctypes.windll.user32.GetAsyncKeyState(0x01)
-                except Exception:
-                    pass
-                self._active_aug_session = {
-                    "choices": choices, "stage": stage,
-                    "last_hover_slot": None, "last_hover_ts": 0.0,
-                    "hover_slot": None, "hover_started_ts": 0.0,
-                    "last_stable_slot": None, "last_stable_ts": 0.0,
-                    "clicked_slot": None, "clicked_ts": 0.0, "click_locked": False,
-                    "last_reroll_click_ts": 0.0,
-                }
-            else:
-                self._active_aug_session["choices"] = choices
-            target = self._active_augment_target(catalog, scan=stabilized)
-            comparison = compare_augments(
-                catalog, choices, stage, target,
-                bridge_academy=True, scan=stabilized, owned_augments=self.owned_augments,
-                allowed_comps=self._active_allowed_comps(),
-            )
-            stabilized["augment_comparison"] = comparison
-            self.last_augment_comparison = comparison
-            self.quick_lookup.apply_board_scan(stabilized)
-            self.quick_lookup_overlay.apply_board_scan(stabilized)
-            if self.augment_dialog and self.augment_dialog.isVisible():
-                names = [catalog.display_name(cid) if cid else "" for cid in choices]
-                self.augment_dialog.apply_choices(names, stage)
-            if restore:
-                self.showNormal()
-                self.raise_()
-            self.set_status(f"海克斯识别完成（{elapsed:.0f}ms）· {comparison['action']}")
-            debug.record("board.augment_detected", trigger=trigger, elapsed_ms=elapsed, stage=stage,
-                         target=target, choices=choices, action=comparison["action"])
-            self.update_overlay()
-            return
+        return stabilized, elapsed
 
+    def _apply_augment_scan(self, stabilized, catalog, restore, trigger, elapsed):
+        stage = stabilized.get("stage")
+        choices = list(stabilized["augment_choices"])
+        self._recent_modal_choices.update(c for c in choices if c)
+        is_new_sess = (self._active_aug_session is None or self._active_aug_session.get("stage") != stage)
+        # Preserve a previously confirmed slot when hovering a card enlarges/occludes its title
+        # into a transient blank reading (never blocks real rerolls where a new ID or reroll click occurs).
+        if not is_new_sess:
+            prev_choices = list(self._active_aug_session.get("choices") or [])
+            last_rr = float(self._active_aug_session.get("last_reroll_click_ts") or 0.0)
+            if len(prev_choices) == len(choices) and (time.monotonic() - last_rr) > 3.0:
+                merged_choices = []
+                for prev_c, cur_c in zip(prev_choices, choices):
+                    merged_choices.append(cur_c or prev_c)
+                if merged_choices != choices:
+                    choices = merged_choices
+                    stabilized["augment_choices"] = list(choices)
+        # If the augment modal re-opens on the SAME stage shortly after an auto-capture, the player had
+        # merely clicked "Hide Augments" to inspect the board — roll back that premature capture!
+        if is_new_sess and isinstance(self._last_auto_aug_round, dict):
+            prev_round = self._last_auto_aug_round
+            if (
+                prev_round.get("stage") == stage
+                and (time.monotonic() - float(prev_round.get("ts") or 0.0)) <= 35.0
+            ):
+                premature_id = prev_round.get("picked")
+                if premature_id and premature_id in self.owned_augments:
+                    self.owned_augments.remove(premature_id)
+                    self.state.augments = list(self.owned_augments)
+                    self._save_active_match_state()
+                    debug.record("augment.hide_modal_rollback", rolled_back=premature_id, stage=stage)
+                self._last_auto_aug_round = None
+        rerolled = (not is_new_sess and list(self._active_aug_session.get("choices") or []) != choices)
+        if is_new_sess or rerolled:
+            self._pending_aug_pick = None
+            self._pillar_confirm_votes.clear()
+            try:
+                # Flush stale Win32 GetAsyncKeyState bit-0 before listening for the actual augment pick click.
+                ctypes.windll.user32.GetAsyncKeyState(0x01)
+            except Exception:
+                pass
+            self._active_aug_session = {
+                "choices": choices, "stage": stage,
+                "last_hover_slot": None, "last_hover_ts": 0.0,
+                "hover_slot": None, "hover_started_ts": 0.0,
+                "last_stable_slot": None, "last_stable_ts": 0.0,
+                "clicked_slot": None, "clicked_ts": 0.0, "click_locked": False,
+                "last_reroll_click_ts": 0.0,
+            }
+        else:
+            self._active_aug_session["choices"] = choices
+        target = self._active_augment_target(catalog, scan=stabilized)
+        comparison = compare_augments(
+            catalog, choices, stage, target,
+            bridge_academy=True, scan=stabilized, owned_augments=self.owned_augments,
+            allowed_comps=self._active_allowed_comps(),
+        )
+        stabilized["augment_comparison"] = comparison
+        self.last_augment_comparison = comparison
+        self.quick_lookup.apply_board_scan(stabilized)
+        self.quick_lookup_overlay.apply_board_scan(stabilized)
+        if self.augment_dialog and self.augment_dialog.isVisible():
+            names = [catalog.display_name(cid) if cid else "" for cid in choices]
+            self.augment_dialog.apply_choices(names, stage)
+        if restore:
+            self.showNormal()
+            self.raise_()
+        self.set_status(f"海克斯识别完成（{elapsed:.0f}ms）· {comparison['action']}")
+        debug.record("board.augment_detected", trigger=trigger, elapsed_ms=elapsed, stage=stage,
+                     target=target, choices=choices, action=comparison["action"])
+        self.update_overlay()
+        return
+
+
+    def _resolve_pending_augment_choice(self, stabilized):
         # Augment modal just closed -> prefer confirmed card-body click; if anti-cheat blocked
         # GetAsyncKeyState, fall back to a fresh stable card-body dwell (<= 2.2s before close).
         if self._active_aug_session is not None:
@@ -2239,6 +2259,8 @@ class QtApp(QMainWindow):
                     self._pending_aug_pick = {"choices": valid_choices, "stage": sess.get("stage"),
                                               "closed_at": now_c}
 
+
+    def _finalize_board_scan(self, stabilized, catalog, restore, elapsed, trigger):
         # Left augment pedestal 2D icon+color auto-sync (prep-only for new adds so away-board combat never captures opponent's pillar!)
         self._sync_pillar_augments(
             stabilized.get("pillar_augments") or [],
@@ -2295,6 +2317,7 @@ class QtApp(QMainWindow):
                      inv_names=[catalog.name(i) for i in (stabilized.get("inventory_items") or [])],
                      top=top)
         self.update_overlay()
+
 
     def _build_board_overlay_payload(self):
         catalog = self.ranking_catalog or self.catalog

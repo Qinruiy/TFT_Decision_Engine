@@ -435,29 +435,51 @@ _TRAD_TO_SIMP = str.maketrans(
 _TW_YONE_LABELS = frozenset(('犽凝', '狂凝', '牙凝', '狡凝', '狩凝', '犸凝'))
 
 
+def _tw_shop_threshold(text):
+    # On TW the rare first glyph of Yone is consistently scored poorly.
+    # Keep the regular threshold for all other names, including single glyphs.
+    return .55 if str(text).strip() in _TW_YONE_LABELS else .72
+
+
+def _simplified_shop_threshold(_text):
+    # The simplified catalog keeps upstream's lower OCR threshold.
+    return .58
+
+
+def _resolve_tw_shop_champion(text, catalog):
+    # TW uses a full-width dot in Renata's name. OCR also reads it as · or .
+    label = re.sub(r'[．.·•。]', '', str(text)).strip()
+    label = label.rstrip('：:')
+    label = {'好運': '好運姐', '凱莎厂': '凱莎'}.get(label, label)
+    if label in _TW_YONE_LABELS and 'DA_Yone19' in catalog.entities['champions']:
+        return 'DA_Yone19'
+    return catalog.resolve(label, 'champions')
+
+
+_SHOP_STRATEGIES = {
+    'tw': (_tw_shop_threshold, _resolve_tw_shop_champion),
+    'simplified': (_simplified_shop_threshold, None),
+}
+
+
+def _shop_strategy(catalog):
+    """Select one region recognition strategy for both OCR threshold and name resolution."""
+    return _SHOP_STRATEGIES['tw' if getattr(catalog, 'tw_names', None) else 'simplified']
+
+
 def _shop_reading(text, score, catalog):
     if not text:
         return None
-    # On TW the rare first glyph of Yone is consistently scored poorly.
-    # Keep the regular threshold for all other names, including single glyphs.
-    # The simplified catalog keeps upstream's lower OCR threshold.
-    threshold = .72 if getattr(catalog, 'tw_names', None) else .58
-    if getattr(catalog, 'tw_names', None) and text.strip() in _TW_YONE_LABELS:
-        threshold = .55
-    return _resolve_shop_champion(text, catalog) if (score or 0) >= threshold else None
+    threshold, _ = _shop_strategy(catalog)
+    return _resolve_shop_champion(text, catalog) if (score or 0) >= threshold(text) else None
 
 
 def _resolve_shop_champion(text, catalog):
     if not text:
         return None
-    if getattr(catalog, 'tw_names', None):
-        # TW uses a full-width dot in Renata's name. OCR also reads it as · or .
-        label = re.sub(r'[．.·•。]', '', str(text)).strip()
-        label = label.rstrip('：:')
-        label = {'好運': '好運姐', '凱莎厂': '凱莎'}.get(label, label)
-        if label in _TW_YONE_LABELS and 'DA_Yone19' in catalog.entities['champions']:
-            return 'DA_Yone19'
-        hit = catalog.resolve(label, 'champions')
+    _, tw_resolver = _shop_strategy(catalog)
+    if tw_resolver:
+        hit = tw_resolver(text, catalog)
         if hit:
             return hit
     cleaned = str(text).translate(_TRAD_TO_SIMP).strip()
