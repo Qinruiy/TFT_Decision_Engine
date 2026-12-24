@@ -2479,13 +2479,18 @@ class QtApp(QMainWindow):
             pending_aug_pick=self._pending_aug_pick,
         )
 
+    def _jev_runtime_enabled(self):
+        """Single runtime gate for Jev memory sync and outbound advice."""
+        jev = getattr(self, 'jev', None)
+        return (jev is not None and not getattr(jev, 'blocked', False)
+                and os.getenv('TDE_JEV') == '1')
+
     def _sync_jev_memory(self, catalog, scan):
         """Update Jev-only match memory; never called unless Jev is enabled."""
         memory = getattr(self, 'match_memory', None)
         if not isinstance(memory, MatchMemory):
             return
-        jev = getattr(self, 'jev', None)
-        if jev is None or getattr(jev, 'blocked', False) or os.getenv('TDE_JEV') != '1':
+        if not QtApp._jev_runtime_enabled(self):
             return
         scan = scan or {}
         stage = scan.get('stage')
@@ -2521,8 +2526,9 @@ class QtApp(QMainWindow):
         should_show = bool((active or self.overlay_manual_show) and self.overlay_enabled and not hiding_for_capture)
         payload = self._build_board_overlay_payload()
         if payload:
-            if (self.jev and should_show and active and self.session.match and self.last_board_scan
-                    and self.jev.live is self.last_board_scan and time.monotonic() - self.last_board_scan_time < 10):
+            if (QtApp._jev_runtime_enabled(self) and should_show and active and self.session.match
+                    and self.last_board_scan and self.jev.live is self.last_board_scan
+                    and time.monotonic() - self.last_board_scan_time < 10):
                 cat = self.ranking_catalog or self.catalog
                 try:
                     target = find_comp(cat, self.state.target_comp) if self.state.target_comp else None
@@ -3314,18 +3320,23 @@ class QtApp(QMainWindow):
                 memory.invalidate()
         if new_match:
             self._new_match_epoch_applied = True
+        uncertain = bool(getattr(tracker, 'uncertain', False))
         debug.record('session.phase', phase=tracker.phase, paused=tracker.paused)
         if tracker.paused or tracker.match:
             self.capture_generation += 1
             self.game_frames.close()
             self._shop_retry = False
-            if tracker.paused:
+            if uncertain and tracker.match:
+                # Log unavailable while a match is still known: keep board/match context
+                # but stay paused so no requests are sent until the log recovers.
+                self.set_status('對局日誌暫時無法讀取，已暫停雲端建議與盤面掃描，恢復後繼續。')
+            elif tracker.paused:
                 # Keep the timeline available for review until the next game starts.
                 self._save_active_match_state()
                 self._saw_lobby_gap = True
                 self.clear_board_scan()
                 self.set_status('已暂停大厅与结算页扫描，进入对局后自动恢复。')
-            elif previous or was_paused or self._match_peak_stage or self.owned_augments:
+            elif new_match:
                 self._reset_match_progress(reason='auto_new_match')
                 self.clear_board_scan()
                 self.last_auto_board_attempt = 0.0

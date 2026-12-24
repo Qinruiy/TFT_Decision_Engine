@@ -1,4 +1,5 @@
 """Read only the standalone client's lobby transition markers; retain no log text."""
+from collections import deque
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,7 @@ _TRANSITION = re.compile(
     rb'TFTLobbySubsystem(?:_\d+)?: Entering LobbyState\[ETFTLobbyState::(\w+)\]$'
 )
 _NON_GAME = {'EndOfGameInterstitial', 'EndOfGameSummary', 'Frontend', 'SoloMode', 'Matchmaking'}
+_MAX_SEEN_MARKERS = 512
 
 
 class SessionTracker:
@@ -18,28 +20,63 @@ class SessionTracker:
         self.file_id = None
         self.phase = None
         self.match = None
-        # Increments only when a genuinely new match is confirmed (not on log gaps/recovery).
+        # Increments only when a genuinely new match is confirmed (not on log gaps/replay).
         self.match_epoch = 0
+        self.uncertain = False
+        self._seen = set()
+        self._seen_order = deque()
 
     @property
     def paused(self):
-        return self.phase in _NON_GAME
+        # Unavailable/indeterminate logs must pause cloud sending and invalidate old responses.
+        return bool(self.uncertain or self.phase in _NON_GAME)
+
+    def _remember(self, key):
+        if key in self._seen:
+            return False
+        self._seen.add(key)
+        self._seen_order.append(key)
+        while len(self._seen_order) > _MAX_SEEN_MARKERS:
+            old = self._seen_order.popleft()
+            self._seen.discard(old)
+        return True
+
+    def _apply_marker(self, stamp, phase):
+        key = (stamp, phase)
+        if not self._remember(key):
+            # Replayed marker from a rotated/truncated log. Preserve event identity so an
+            # old match replay never starts a fresh budget epoch; if a transient unseen
+            # non-game marker moved state away, restore the known match phase without bumping epoch.
+            if phase == 'InGame':
+                if self.match is None:
+                    self.match = stamp
+                    self.phase = 'InGame'
+                elif self.match == stamp and self.phase != 'InGame':
+                    self.phase = 'InGame'
+            return
+        if phase == 'InGame':
+            if self.phase != phase:
+                if self.match is None or self.match != stamp:
+                    self.match = stamp
+                    self.match_epoch += 1
+            elif self.match is None:
+                self.match = stamp
+                self.match_epoch += 1
+        else:
+            self.match = None
+        self.phase = phase
 
     def poll(self):
         try:
             with self.path.open('rb') as stream:
                 stat = os.fstat(stream.fileno())
                 if self.file_id != stat.st_ino or stat.st_size < self.offset:
-                    # Mid-match log rotation/truncation is a continuity gap, not proof of a new match:
-                    # keep the active match/phase and resume reading future appended lines from EOF.
-                    if self.match is not None:
-                        self.file_id = stat.st_ino
-                        self.offset = stat.st_size
-                        stream.seek(self.offset)
-                    else:
-                        self.offset = 0
-                        self.phase = self.match = None
-                        self.file_id = stat.st_ino
+                    # File rotation/truncation is not proof of a new match. Re-read from the
+                    # beginning and replay through marker-identity dedupe so a rotated log
+                    # containing old markers cannot duplicate an epoch while a rotated log
+                    # containing a new match marker is still detected.
+                    self.file_id = stat.st_ino
+                    self.offset = 0
                 stream.seek(self.offset)
                 for line in stream:
                     if not line.endswith(b'\n'):
@@ -51,15 +88,12 @@ class SessionTracker:
                     if not event:
                         continue
                     stamp, phase = (part.decode('ascii') for part in event.groups())
-                    if phase == 'InGame':
-                        if self.phase != phase and self.match is None:
-                            self.match = stamp
-                            self.match_epoch += 1
-                    else:
-                        self.match = None
-                    self.phase = phase
+                    self._apply_marker(stamp, phase)
+            self.uncertain = False
         except OSError:
-            # Transient log read failure while in a match must not clear the active match epoch.
-            if self.match is None:
-                self.file_id = self.phase = self.match = None
+            # Unavailable/unreadable log after it was previously readable: pause and mark
+            # state uncertain. Keep the known match/phase so recovery of the same match does
+            # not reset its budget; a real new match marker after recovery increments once.
+            if self.file_id is not None or self.phase is not None or self.match is not None:
+                self.uncertain = True
         return self.phase
