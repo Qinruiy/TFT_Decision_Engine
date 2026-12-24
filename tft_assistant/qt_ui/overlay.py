@@ -1711,6 +1711,11 @@ class QtAdviceOverlay(QWidget):
                     self._hide_popup_now()
                 self.structured_signature = signature
                 _clear_layout(self.structured_layout)
+                if payload.get('jev_tip'):
+                    tip = QLabel('Jev · ' + payload['jev_tip'])
+                    tip.setWordWrap(True)
+                    tip.setStyleSheet('color: #83DAD3; font-size: 12px; font-weight: 600;')
+                    self.structured_layout.addWidget(tip)
                 mode = payload.get("mode", "comps")
                 if mode == "augments":
                     aug_bar = QHBoxLayout()

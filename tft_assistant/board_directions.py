@@ -164,7 +164,9 @@ class BoardScanStabilizer:
     """Anti-occlusion buffer so combat VFX / carousel never drop items/units/traits mid-match."""
 
     def __init__(self, window_frames: int = 3, max_age_seconds: float = 18.0, equipped_ttl: float = 180.0,
-                 *, remember_rageblade=False):
+                 *, remember_rageblade=False, roster_ttl=0):
+        self.roster_ttl = roster_ttl
+        self._last_roster = None
         self.remember_rageblade = remember_rageblade
         self._rageblade_count = 0
         self.window_frames = max(1, int(window_frames))
@@ -180,6 +182,7 @@ class BoardScanStabilizer:
 
     def reset(self):
         self._frames.clear()
+        self._last_roster = None
         self._match_equipped.clear()
         self._rageblade_count = 0
         self._match_unit_stars.clear()
@@ -288,6 +291,25 @@ class BoardScanStabilizer:
                 if prev.get("recap_units"):
                     out["recap_units"] = list(prev["recap_units"])
                     break
+
+        # TW damage panel may only appear once per round. Keep raw observations
+        # for the locked roster only, separate from strategy and star tracking.
+        if self.roster_ttl:
+            if self._last_roster and ts - self._last_roster[0] > self.roster_ttl:
+                self._last_roster = None
+            ids = {u['id'] for u in cur_recap if isinstance(u, dict) and u.get('id')}
+            if scan.get('recap_side') == 'opponent':
+                ids = set()
+            previous = self._last_roster[1] if self._last_roster else set()
+            level = out.get('level') or 0
+            if ids and not (ids < previous and len(ids) < level):
+                stars = {u['id']: u['stars'] for u in cur_recap if isinstance(u, dict)
+                         and u.get('id') in ids and u.get('stars_known') and u.get('stars') in (1, 2, 3, 4)}
+                self._last_roster = (ts, ids, stars)
+            if self._last_roster:
+                out['roster_ids'] = sorted(self._last_roster[1])
+                out['roster_stars'] = dict(self._last_roster[2])
+                out['roster_cached'] = self._last_roster[0] != ts
 
         # 3.5 Latch confirmed 2★ / 3★ star levels per board unit so transient star-OCR flickers never
         #     re-highlight already 2-star non-3-star core cards in the shop.

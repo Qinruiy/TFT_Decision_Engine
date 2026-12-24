@@ -75,6 +75,29 @@ def test_no_blind_pillar_import():
     assert win._pending_aug_pick is None
 
 
+def test_pillar_probe_rejects_stale_and_requires_two_frames(monkeypatch):
+    from queue import SimpleQueue
+    from tft_assistant.qt_ui import app
+    monkeypatch.setattr(app.capture, 'is_foreground', lambda w: True)
+    pending = dict(stage='3-2', choices=['A', 'B', 'C'])
+    win = Mock(_pillar_results=SimpleQueue(), _pillar_confirm_votes={}, _pending_aug_pick=pending,
+               session=SimpleNamespace(paused=False), capture_generation=7, closed=False,
+               _active_aug_session=None, owned_augments=[], _user_removed_augments=set(),
+               last_board_scan={'stage': '3-2'})
+    win._sync_pillar_augments = lambda *a, **k: QtApp._sync_pillar_augments(win, *a, **k)
+    def drain(gen, session):
+        win._pillar_results.put((gen, session, object(), {'augments': ['B'], 'slots': []}))
+        QtApp._drain_pillar_checks(win)
+    drain(6, pending)
+    drain(7, dict(pending))
+    assert win._pillar_confirm_votes == {}
+    drain(7, pending)
+    assert win.owned_augments == []
+    drain(7, pending)
+    assert win.owned_augments == ['B']
+    assert win._pending_aug_pick is None
+
+
 def test_end_of_game_then_next_match(tmp_path):
     log = tmp_path/'TFT.log'
     log.write_bytes(marker('InGame'))
@@ -118,6 +141,23 @@ def test_empty_shop_retries_unchanged_frame_once(monkeypatch):
     assert win.last_board_scan['shop_units'] == [None]*5
 
 
+def test_tw_locked_roster_survives_hidden_panel_and_replaces_swaps():
+    from tft_assistant.board_directions import BoardScanStabilizer
+    tracker = BoardScanStabilizer(roster_ttl=150)
+    def scan(t, ids='', side='unknown'):
+        return tracker.stabilize(dict(level=3, recap_side=side,
+            recap_units=[{'id': uid} for uid in ids]), now_ts=t)
+    assert scan(0, 'abc')['roster_ids'] == list('abc')
+    assert scan(40)['roster_cached']
+    assert scan(60, 'ab')['roster_ids'] == list('abc')
+    assert scan(80, 'xyz', 'opponent')['roster_ids'] == list('abc')
+    assert 'roster_ids' not in scan(151)
+    scan(160, 'abc')
+    assert scan(165, 'abd')['roster_ids'] == list('abd')
+    tracker.reset()
+    assert 'roster_ids' not in scan(170)
+
+
 def test_tw_shop_real_ocr_variants(monkeypatch):
     monkeypatch.setenv('TDE_TW', '1')
     catalog = DataStore().load()
@@ -125,5 +165,8 @@ def test_tw_shop_real_ocr_variants(monkeypatch):
         assert _resolve_shop_champion('睿娜妲'+sep+'格萊斯克', catalog) == 'DA_RenataGlasc19'
     for name in ('犽凝','牙凝','狂凝'):
         assert _resolve_shop_champion(name, catalog) == 'DA_Yone19'
-    for text in ('凝', '1', 'KO', '_', ''):
+    assert _resolve_shop_champion('逆命：.', catalog) == 'DA_TwistedFate19'
+    assert _resolve_shop_champion('好運', catalog) == 'DA_MissFortune19'
+    assert _resolve_shop_champion('凱莎厂', catalog) == 'DA_Kaisa19'
+    for text in ('凝', '凱', '1', 'KO', '_', ''):
         assert _resolve_shop_champion(text, catalog) is None

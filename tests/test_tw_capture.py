@@ -19,6 +19,22 @@ def test_no_hide_for_standalone_scan(trigger):
     assert not win.capture_inflight
 
 
+def test_fullscreen_shop_uses_physical_size_and_ignores_overlay(monkeypatch):
+    target = capture.Window(10, 'TFT', 2560, 1440, True)
+    stream = capture.GameFrames()
+    def rect(handle, ptr):
+        ptr._obj.right, ptr._obj.bottom = 3840, 2160
+        return True
+    user = Mock(GetClientRect=rect)
+    monkeypatch.setattr(capture.ctypes, 'windll', Mock(user32=user), raising=False)
+    with patch.object(capture, 'is_foreground', side_effect=[True, True, True, False]), \
+            patch.object(stream, 'grab', return_value='strip') as grab:
+        box = (.18, .875, .82, .998)
+        assert stream.foreground_strip(target, box) == ('strip', (3840, 2160))
+        grab.assert_called_once_with(target, 2458, 266, offset=(691, 1890))
+        assert stream.foreground_strip(target, box) == (None, None)
+
+
 def test_drop_frame_when_losing_focus():
     stream = capture.GameFrames()
     target = capture.Window(10, 'TFT', 2560, 1440, True)

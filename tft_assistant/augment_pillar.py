@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import time
 import urllib.request
+from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -28,6 +29,23 @@ def augment_icon_directory(catalog, root=DATA / "assets/augments") -> Path:
     return Path(root) / hashlib.sha256(key.encode()).hexdigest()[:20]
 
 
+def missing_augment_icons(catalog, folder):
+    cached = {p.name for p in folder.glob('*.png')}
+    return any(hashlib.sha256(uid.encode()).hexdigest()[:20] + '.png' not in cached
+               for uid in catalog.entities.get('augments', {}))
+
+
+def offered_matches(detected, choices, excluded=()):
+    """Only alias verified identical art. Some other Plus variants have different icons."""
+    twins = {'DA_AllThatShimmers', 'DA_AllThatShimmers+'}
+    detected, choices, excluded = set(detected), set(choices), set(excluded)
+    matches = (detected & choices) - excluded - twins
+    versions = choices & twins
+    if len(versions) == 1 and detected & twins and not excluded & twins:
+        matches.update(versions)
+    return matches
+
+
 def fetch_augment_icons(catalog, root=DATA / "assets/augments") -> int:
     """Download and cache season-scoped 64x64 augment icon PNGs from Riot DataDragon."""
     augments = catalog.entities.get("augments") or {}
@@ -39,7 +57,7 @@ def fetch_augment_icons(catalog, root=DATA / "assets/augments") -> int:
     def _fetch_one(pair):
         identifier, entry = pair
         filename = (entry.get("image") or {}).get("full", "")
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.png", filename):
+        if not re.fullmatch(r"[A-Za-z0-9_.+-]+\.png", filename):
             return False
         path = folder / (hashlib.sha256(identifier.encode()).hexdigest()[:20] + ".png")
         try:
@@ -47,7 +65,7 @@ def fetch_augment_icons(catalog, root=DATA / "assets/augments") -> int:
                 with Image.open(path) as icon:
                     icon.verify()
                 return True
-            url = f"https://ddragon.leagueoflegends.com/cdn/{catalog.version}/img/tft-augment/{filename}"
+            url = f"https://ddragon.leagueoflegends.com/cdn/{catalog.version}/img/tft-augment/{quote(filename, safe='')}"
             request = urllib.request.Request(url, headers=HTTP_HEADERS)
             with urllib.request.urlopen(request, timeout=15) as response:
                 content = response.read(1_000_001)
@@ -158,19 +176,24 @@ def _validate_strip(roi: np.ndarray, x: int, y: int, bw: int, bh: int, min_side:
     return count, dark_frac, bright_frac
 
 
-def locate_pillar_icons(image: Image.Image) -> list[tuple[tuple[int, int, int, int], np.ndarray]]:
+PILLAR_BOX = (.215, .185, .345, .325)
+
+
+def locate_pillar_icons(image: Image.Image, *, client_size=None) -> list[tuple[tuple[int, int, int, int], np.ndarray]]:
     """Locate 1..4 horizontal black-backed 2D augment icons floating above the left pedestal.
 
     Works on both bright and dark arena skins by combining dark-box detection with
     glyph-guided dark-strip isolation (excluding empty arena shadows).
     Returns a list of ((x, y, w, h), rgb_patch) ordered left-to-right.
     """
-    w, h = image.size
+    w, h = client_size or image.size
     if w < 640 or h < 400 or (w / h) < 1.35:
         return []
-    rx0, ry0 = round(w * 0.215), round(h * 0.185)
-    rx1, ry1 = round(w * 0.345), round(h * 0.325)
-    roi = np.asarray(image.crop((rx0, ry0, rx1, ry1)).convert("RGB"))
+    box = tuple(round(f * s) for f, s in zip(PILLAR_BOX, (w, h, w, h)))
+    rx0, ry0, rx1, ry1 = box
+    if client_size and image.size != (rx1 - rx0, ry1 - ry0):
+        return []
+    roi = np.asarray((image if client_size else image.crop(box)).convert('RGB'))
     if roi.size == 0:
         return []
 
@@ -384,11 +407,11 @@ class AugmentPillarRecognizer:
         best_adj = float(adjusted[best_i])
 
         # Compute margin against the best distinct-artwork candidate (ignoring Plus/Base twin with identical icon).
-        best_base = re.sub(r"(?:PlusPlus|Plus|Gold|Prism|Silver|III|II|I)$", "", best_tmpl["id"])
+        best_base = re.sub(r"(?:PlusPlus|Plus|\+{1,2}|Gold|Prism|Silver|III|II|I)$", "", best_tmpl["id"])
         second_distinct_raw = 0.0
         second_distinct_adj = 0.0
         for idx in order[1:12]:
-            cand_base = re.sub(r"(?:PlusPlus|Plus|Gold|Prism|Silver|III|II|I)$", "", self.templates[int(idx)]["id"])
+            cand_base = re.sub(r"(?:PlusPlus|Plus|\+{1,2}|Gold|Prism|Silver|III|II|I)$", "", self.templates[int(idx)]["id"])
             if cand_base != best_base:
                 second_distinct_raw = float(raw_sim[int(idx)])
                 second_distinct_adj = float(adjusted[int(idx)])
@@ -413,14 +436,15 @@ class AugmentPillarRecognizer:
             ],
         }
 
-    def read(self, image: Image.Image, *, prefer_ids: set[str] | None = None, stage: str | None = None) -> dict:
+    def read(self, image: Image.Image, *, prefer_ids: set[str] | None = None, stage: str | None = None,
+             client_size=None) -> dict:
         """Scan the left augment pedestal and return matched owned augment IDs and diagnostics."""
         started = time.perf_counter()
         if not self.ready:
             # Lazily pick up icons if background download finished after scanner init.
             if self._loaded_dir and self._loaded_dir.is_dir() and any(self._loaded_dir.glob("*.png")):
                 self.reload()
-        slots = locate_pillar_icons(image)
+        slots = locate_pillar_icons(image, client_size=client_size) if client_size else locate_pillar_icons(image)
         if not slots:
             return {"count": 0, "augments": [], "slots": [], "elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
         matched_ids = []

@@ -392,6 +392,8 @@ def _resolve_shop_champion(text, catalog):
     if getattr(catalog, 'tw_names', None):
         # TW uses a full-width dot in Renata's name. OCR also reads it as · or .
         label = re.sub(r'[．.·•。]', '', str(text)).strip()
+        label = label.rstrip('：:')
+        label = {'好運': '好運姐', '凱莎厂': '凱莎'}.get(label, label)
         if label in _TW_YONE_LABELS and 'DA_Yone19' in catalog.entities['champions']:
             return 'DA_Yone19'
         hit = catalog.resolve(label, 'champions')
@@ -868,7 +870,7 @@ class FastBoardScanner:
                       has_reforger=has_reforger,
                       equipped_items=equipped, bench_equipped_items=bench_equipped,
                       in_combat=bool(in_combat),
-                      recap_units=units, recap_specials=specials,
+                      recap_units=units, recap_specials=specials, recap_side=recap.get('side'),
                       pillar_augments=list(pillar_res.get("augments") or []),
                       pillar_count=int(pillar_res.get("count") or 0),
                       pillar_slots=pillar_res.get('slots', []) if pillar_choices else [],

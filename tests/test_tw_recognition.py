@@ -17,6 +17,54 @@ def scanner(monkeypatch):
     return FastBoardScanner(DataStore().load())
 
 
+def test_plus_icon_download_and_cache(tmp_path, monkeypatch):
+    import io
+    from tft_assistant import augment_pillar as pillar
+    uid = 'DA_AllThatShimmers+'
+    cat = SimpleNamespace(season=19, version='16.24.1', entities={
+        'augments': {uid: {'image': {'full': uid + '.png'}}}})
+    folder = pillar.augment_icon_directory(cat, tmp_path)
+    folder.mkdir()
+    for i in range(51):
+        (folder / f'{i}.png').touch()
+    assert pillar.missing_augment_icons(cat, folder)
+    data = io.BytesIO()
+    Image.new('RGB', (64, 64)).save(data, 'PNG')
+    with patch.object(pillar.urllib.request, 'urlopen', return_value=io.BytesIO(data.getvalue())) as fetch:
+        assert pillar.fetch_augment_icons(cat, tmp_path) == 1
+        assert fetch.call_args.args[0].full_url.endswith('/DA_AllThatShimmers%2B.png')
+        assert not pillar.missing_augment_icons(cat, folder)
+        assert pillar.fetch_augment_icons(cat, tmp_path) == 1
+        fetch.assert_called_once()
+
+
+def test_unique_offered_variant():
+    from tft_assistant.augment_pillar import offered_matches
+    base = 'DA_AllThatShimmers'
+    plus = base + '+'
+    assert offered_matches([base], [plus, 'B', 'C']) == {plus}
+    assert offered_matches([plus], [base, 'B']) == {base}
+    assert not offered_matches([base], [base, plus])
+    assert not offered_matches([base], [plus], [base])
+    assert not offered_matches([base], [plus], [plus])
+    assert not offered_matches(['DA_BoosterPack'], ['DA_BoosterPackPlus'])
+
+
+def test_pillar_strip_matches_full_frame(scanner):
+    from tft_assistant.augment_pillar import PILLAR_BOX
+    frame = Image.new('RGB', (3840, 2160), 'grey')
+    draw = ImageDraw.Draw(frame)
+    draw.rectangle((958, 508, 1101, 579), fill='black')
+    for x in (972, 1044):
+        draw.ellipse((x, 522, x + 42, 564), fill='gold')
+    box = tuple(round(f * s) for f, s in zip(PILLAR_BOX, frame.size * 2))
+    full = scanner.pillar.read(frame)
+    assert full['count'] == 2
+    strip = scanner.pillar.read(frame.crop(box), client_size=frame.size)
+    assert strip['slots'] == full['slots']
+    assert not scanner.pillar.read(frame.crop(box), client_size=(2560, 1440))['slots']
+
+
 def test_yone_both_scans(scanner):
     image = Image.new('RGB', (2560,1440), 'white')
     batch = SimpleNamespace(txts=['狂凝', '牙凝', '狡凝', '凝', '阿璃'], scores=[.62,.55,.71,.99,.71])

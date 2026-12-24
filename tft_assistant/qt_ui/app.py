@@ -23,7 +23,8 @@ from .localized import QLabel, QPushButton
 from ..tw_text import ui_text
 
 from .. import APP_VERSION, RELEASES_URL, capture, check_latest_release, diagnostics as debug
-from ..augment_pillar import augment_icon_directory, fetch_augment_icons
+from ..jev import Advisor, shop_crop
+from ..augment_pillar import augment_icon_directory, fetch_augment_icons, missing_augment_icons, offered_matches
 from ..board_directions import BoardScanStabilizer, DirectionStabilizer, recommend_directions
 from ..board_scanner import FastBoardScanner
 from ..calibration import load_calibration
@@ -187,6 +188,7 @@ class QtApp(QMainWindow):
         self.capture_inflight = False
         self.game_frames = capture.GameFrames()
         self.session = session
+        self.jev = Advisor.configured() if session is not None else None
         if session is not None:
             session.poll()
             debug.record('session.phase', phase=session.phase, paused=session.paused)
@@ -203,6 +205,9 @@ class QtApp(QMainWindow):
         self.shop_scan_results = queue.Queue()
         self.aug_reroll_busy = False
         self.aug_reroll_results = queue.Queue()
+        self._pillar_results = queue.SimpleQueue()
+        self._pillar_busy = False
+        self._next_pillar_check = 0.0
         self._last_shop_fingerprint = None
         self._last_shop_activity_ts = 0.0
         self._pvp_confirmed_count = 0
@@ -212,7 +217,9 @@ class QtApp(QMainWindow):
         self.last_board_direction_top = None
         self.last_direction_result = None
         self.last_direction_sig = None
-        self.scan_stabilizer = BoardScanStabilizer(remember_rageblade=session is not None)
+        self.scan_stabilizer = BoardScanStabilizer(
+            remember_rageblade=session is not None, roster_ttl=150 if session else 0,
+        )
         self.direction_stabilizer = DirectionStabilizer()
         self.last_augment_comparison = None
         self._active_aug_session = None
@@ -313,7 +320,7 @@ class QtApp(QMainWindow):
         self._shop_timer.start()
 
         self._aug_cursor_timer = QTimer(self)
-        self._aug_cursor_timer.setInterval(30)
+        self._aug_cursor_timer.setInterval(12 if session is not None else 30)
         self._aug_cursor_timer.timeout.connect(self._poll_augment_cursor)
         self._aug_cursor_timer.start()
 
@@ -609,7 +616,7 @@ class QtApp(QMainWindow):
             a_dir = augment_icon_directory(catalog)
             need_portraits = not p_dir.is_dir() or len(list(p_dir.glob("*.png"))) < 20
             need_items = not i_dir.is_dir() or len(list(i_dir.glob("*.png"))) < 20
-            need_augments = not a_dir.is_dir() or len(list(a_dir.glob("*.png"))) < 50
+            need_augments = missing_augment_icons(catalog, a_dir)
         except Exception:
             return
         if not need_portraits and not need_items and not need_augments:
@@ -1664,6 +1671,14 @@ class QtApp(QMainWindow):
                         frame = self.game_frames.foreground_frame(target)
                 hints = {'pillar_choices': pillar_choices} if pillar_choices else {}
                 scan = self._get_board_scanner(catalog).scan(frame, scan_augments=want_augs, **hints)
+                advisor = self.jev
+                if advisor and not advisor.blocked and target is not None and target.standalone and trigger == 'auto':
+                    scan['_jev_live'] = True
+                    if advisor.vision and frame.info.get('tde_window_capture'):
+                        try:
+                            scan['_jev_crop'] = shop_crop(frame, scan)
+                        except Exception:
+                            debug.record('jev.crop_skipped')
                 self.board_scan_results.put((scan, catalog, generation, restore, trigger, None))
             except Exception as err:
                 tb = traceback.format_exc()[-600:]
@@ -1815,6 +1830,7 @@ class QtApp(QMainWindow):
         new_lv_now = scan.get("level")
         lobby_returned_early = bool(
             self._saw_lobby_gap
+            and not (self.session and self.session.match)
             and (
                 (new_st_now is not None and new_st_now[0] == 1)
                 or (isinstance(new_lv_now, int) and 1 <= new_lv_now <= 3)
@@ -1858,6 +1874,8 @@ class QtApp(QMainWindow):
             self._match_peak_level = lv_val
         self.detected_layout = "pvp"
         # Stabilize combat-VFX occlusions on live/auto scans while keeping augment & shop fresh
+        crop = scan.pop('_jev_crop', None)
+        live = scan.pop('_jev_live', False)
         stabilized = self.scan_stabilizer.stabilize(scan) if trigger in ("auto", "hotkey", "button", "overlay") else dict(scan)
         self._record_unlocked_champions(stabilized)
         if self.unlocked_champions:
@@ -1866,6 +1884,8 @@ class QtApp(QMainWindow):
         st_s = str(stabilized.get("stage") or "")
         if self.stage1_bought_counts and (st_s.startswith("1-") or st_s == "2-1"):
             stabilized["stage1_owned_counts"] = dict(self.stage1_bought_counts)
+        if self.jev:
+            self.jev.observe(stabilized if live else None, crop)
         self.last_board_scan = stabilized
         self.last_board_scan_time = time.monotonic()
         elapsed = stabilized.get("elapsed_ms", 0)
@@ -2105,6 +2125,21 @@ class QtApp(QMainWindow):
         should_show = bool((active or self.overlay_manual_show) and self.overlay_enabled and not hiding_for_capture)
         payload = self._build_board_overlay_payload()
         if payload:
+            if (self.jev and should_show and active and self.session.match and self.last_board_scan
+                    and self.jev.live is self.last_board_scan and time.monotonic() - self.last_board_scan_time < 10):
+                cat = self.ranking_catalog or self.catalog
+                try:
+                    target = find_comp(cat, self.state.target_comp) if self.state.target_comp else None
+                    tip = self.jev.advise(self.last_board_scan, payload, cat, self.owned_augments,
+                                          self.quick_lookup.goal(), target)
+                    if self.jev.notice:
+                        self.set_status(self.jev.notice)
+                        self.jev.notice = ''
+                    if tip:
+                        payload = dict(payload, jev_tip=tip, signature=(payload.get('signature'), tip))
+                except Exception as err:
+                    debug.record('jev.disabled', error=type(err).__name__)
+                    self.jev = None
             self.overlay.update_structured(payload, should_show, catalog=self.ranking_catalog or self.catalog)
             if self.shop_highlight:
                 slots = list(payload.get("shop_highlight_slots") or []) if self.shop_highlight_enabled else []
@@ -2472,12 +2507,50 @@ class QtApp(QMainWindow):
 
         self.drain_shop_scan()
         self.drain_aug_reroll_scan()
+        self._drain_pillar_checks()
         self.drain_comp_updates()
         self.drain_asset_sync()
         self.drain_release_check()
         self.update_overlay()
 
-    def _sync_pillar_augments(self, pillar_augs, catalog):
+    def _probe_pillar(self, pending, clock):
+        from ..augment_pillar import PILLAR_BOX
+        idx = self.window_picker.currentIndex()
+        win = self.windows[idx] if 0 <= idx < len(self.windows) else None
+        pillar = getattr(self.board_scanner, 'pillar', None)
+        if (not win or not win.standalone or not capture.is_foreground(win)
+                or not pillar or not pillar.ready or self._pillar_busy or self.shop_scan_busy
+                or clock < self._next_pillar_check):
+            return
+        self._pillar_busy = True
+        self._next_pillar_check = clock + .8
+        generation = self.capture_generation
+        stage, choices = pending['stage'], set(pending['choices'])
+
+        def run():
+            result = None
+            try:
+                image, size = self.game_frames.foreground_strip(win, PILLAR_BOX)
+                if image is not None and size:
+                    result = pillar.read(image, client_size=size, stage=stage, prefer_ids=choices)
+            except Exception as exc:
+                debug.record('augment.probe_failed', error=type(exc).__name__)
+            finally:
+                self._pillar_results.put((generation, pending, win, result))
+        threading.Thread(target=run, name='augment.pillar', daemon=True).start()
+
+    def _drain_pillar_checks(self):
+        if self._pillar_results.empty():
+            return
+        generation, pending, win, result = self._pillar_results.get_nowait()
+        self._pillar_busy = False
+        if (not result or self.closed or generation != self.capture_generation
+                or pending is not self._pending_aug_pick or self.session.paused
+                or self._active_aug_session or not capture.is_foreground(win)):
+            return
+        self._sync_pillar_augments(result['augments'], self.catalog, probe_slots=result['slots'])
+
+    def _sync_pillar_augments(self, pillar_augs, catalog, *, probe_slots=None):
         """Confirm and merge left-pedestal 2D-matched augments into owned_augments."""
         if self.session is not None:
             # In the standalone client, unrelated emblems often look like pillar icons.
@@ -2493,10 +2566,11 @@ class QtApp(QMainWindow):
                 self._pillar_confirm_votes.clear()
                 return
             candidates = set(pending.get('choices', ()))
-            matches = set(pillar_augs or ()) & candidates
-            matches -= set(self.owned_augments) | self._user_removed_augments
-            slots = current.get('pillar_slots') or []
-            debug.record('augment.confirm_check', stage=pending['stage'], candidates=sorted(matches),
+            matches = offered_matches(pillar_augs or (), candidates,
+                                      set(self.owned_augments) | self._user_removed_augments)
+            slots = probe_slots if probe_slots is not None else current.get('pillar_slots') or []
+            debug.record('augment.confirm_check', stage=pending['stage'], candidates=sorted(candidates),
+                         matches=sorted(matches), source='strip' if probe_slots is not None else 'board',
                          icons=[(s.get('id'), s.get('score'), s.get('margin')) for s in slots])
             if len(matches) != 1:
                 self._pillar_confirm_votes.clear()
@@ -2512,7 +2586,8 @@ class QtApp(QMainWindow):
                 self.state.augments = list(self.owned_augments)
                 self._save_active_match_state()
                 self.last_direction_sig = None
-                debug.record('augment.pillar_confirmed', picked=aid)
+                debug.record('augment.pillar_confirmed', picked=aid,
+                             delay_s=round(time.monotonic() - pending['closed_at'], 2) if 'closed_at' in pending else None)
             return
         if not pillar_augs or not catalog:
             return
@@ -2602,58 +2677,48 @@ class QtApp(QMainWindow):
         shop_dy = cal["shop_dy"]
         # Capture lower card artwork + bottom name bar so buying/rolling even 1 card triggers an immediate diff.
         rel_box = (0.18, max(0.0, 0.875 + shop_dy), 0.82, min(1.0, 0.998 + shop_dy))
-        try:
-            strip_img, client_size = capture.capture_subrect(win_obj, rel_box)
-        except Exception:
-            return
-        if strip_img is None or not client_size:
-            return
-
-        # Per-slot fingerprint across 5 equal slices so buying a single card isn't diluted across all 5 slots.
-        fp = np.asarray(strip_img.convert("L").resize((80, 10)), dtype=np.int16)
-        if self._last_shop_fingerprint is not None and self._last_shop_fingerprint.shape == fp.shape:
-            diff = np.abs(fp - self._last_shop_fingerprint)
-            max_slot_diff = max(float(diff[:, i * 16:(i + 1) * 16].mean()) for i in range(5))
-            if max_slot_diff < 2.2:
-                if not self._shop_retry:
-                    return
-                self._shop_retry = False
-        self._last_shop_fingerprint = fp
-        self._last_shop_activity_ts = time.monotonic()
         self.shop_scan_busy = True
         generation = self.capture_generation
         context = copy_context()
+        previous_fp = self._last_shop_fingerprint
+        retry = self._shop_retry
+        grab = (self.game_frames.foreground_strip if getattr(win_obj, 'standalone', False)
+                else capture.capture_subrect)
 
         def run():
+            result = (None, None, None, 0.0, generation, None)
             try:
+                strip, dimensions = grab(win_obj, rel_box)
+                if strip is None or not dimensions:
+                    return
+                fp = np.asarray(strip.convert('L').resize((80, 10)), dtype=np.int16)
+                if not retry and previous_fp is not None and previous_fp.shape == fp.shape:
+                    diff = np.abs(fp - previous_fp).reshape(10, 5, 16)
+                    if diff.mean(axis=(0, 2)).max() < 2.2:
+                        return
                 res = self._get_board_scanner(catalog).scan_shop_strip(
-                    strip_img, client_size, rel_box, calibration=cal,
+                    strip, dimensions, rel_box, calibration=cal,
                 )
-                self.shop_scan_results.put((
-                    res["shop_units"], res["shop_raw"], "pvp",
-                    res["elapsed_ms"], generation, None,
-                ))
+                result = (res['shop_units'], res['shop_raw'], fp, res['elapsed_ms'], generation, None)
             except Exception as err:
-                self.shop_scan_results.put((None, None, None, 0.0, generation, str(err)))
+                result = (None, None, None, 0.0, generation, str(err))
+            finally:
+                self.shop_scan_results.put(result)
 
         threading.Thread(target=lambda: context.run(run), name="shop.quick_scan", daemon=True).start()
 
     def drain_shop_scan(self):
         try:
             while True:
-                shop_units, shop_raw, layout, elapsed, generation, error = self.shop_scan_results.get_nowait()
+                shop_units, shop_raw, fp, elapsed, generation, error = self.shop_scan_results.get_nowait()
                 self.shop_scan_busy = False
                 if generation != self.capture_generation or self.closed or error or shop_units is None:
                     continue
+                self._last_shop_fingerprint = fp if isinstance(fp, np.ndarray) else None
                 self.detected_layout = "pvp"
-                if self.session and self.last_board_scan is not None:
-                    previous = self.last_board_scan.get('shop_units') or []
-                    if not any(shop_units) and any(previous) and not self._shop_retry:
-                        # The fingerprint can stay unchanged after a transient OCR miss.
-                        # Retry once, without carrying old highlights into a new roll.
-                        self._shop_retry = True
-                    elif any(shop_units):
-                        self._shop_retry = False
+                # Retry a transient blank once, even with an unchanged fingerprint.
+                previous = (self.last_board_scan or {}).get('shop_units') or []
+                self._shop_retry = bool(self.session and not any(shop_units) and any(previous))
                 if self.last_board_scan is None:
                     self.last_board_scan = {
                         "stage": None, "level": None, "gold": None,
@@ -2667,6 +2732,8 @@ class QtApp(QMainWindow):
                 else:
                     prev = list(self.last_board_scan.get("shop_units") or [])
                     changed = (prev != list(shop_units))
+                    if self.jev and (changed or (self.jev.review and list(shop_raw) != self.last_board_scan.get('shop_raw'))):
+                        self.jev.review = self.jev.last_crop_key = None
                     self.last_board_scan["shop_units"] = list(shop_units)
                     self.last_board_scan["layout"] = "pvp"
                 self._track_stage1_shop_purchases(self.last_board_scan.get("stage"), shop_units)
@@ -2676,6 +2743,7 @@ class QtApp(QMainWindow):
                 if self.stage1_bought_counts and str(self.last_board_scan.get("stage") or "").startswith("1-"):
                     self.last_board_scan["stage1_owned_counts"] = dict(self.stage1_bought_counts)
                 if changed:
+                    self._last_shop_activity_ts = time.monotonic()
                     cat = self.ranking_catalog or self.catalog
                     debug.record(
                         "shop.quick_scan",
@@ -2693,6 +2761,8 @@ class QtApp(QMainWindow):
         tracker.poll()
         if (previous, was_paused) == (tracker.match, tracker.paused):
             return
+        if getattr(self, 'jev', None):
+            self.jev.reset()
         debug.record('session.phase', phase=tracker.phase, paused=tracker.paused)
         if tracker.paused or tracker.match:
             self.capture_generation += 1
@@ -2735,8 +2805,9 @@ class QtApp(QMainWindow):
             or (self.last_board_scan or {}).get("artifact_choices")
         )
         pending = self._pending_aug_pick or {}
-        confirming = bool(self.session and pending.get('stage') == cur_stage
-                          and clock - pending.get('closed_at', 0) < 10)
+        awaiting = bool(self.session and cur_stage and pending.get('stage') == cur_stage
+                        and clock - pending.get('closed_at', 0) < 55)
+        confirming = awaiting and clock - pending['closed_at'] < 10
         if confirming:
             scan_interval = 1.0
         elif self._active_aug_session is not None:
@@ -2755,10 +2826,14 @@ class QtApp(QMainWindow):
                 and clock - self.last_auto_board_attempt >= scan_interval):
             # Yield to active D-rolling so 5s full scans never stall instant shop highlights!
             if (not confirming and self._active_aug_session is None
-                    and (clock - self._last_shop_activity_ts) < 2.0):
+                    and (clock - self._last_shop_activity_ts) < 2.0
+                    and clock - self.last_auto_board_attempt < scan_interval + 2.0):
                 return
             self.last_auto_board_attempt = clock
             self.scan_current_board(trigger="auto")
+        elif (awaiting and self.auto_board_scan and not self.board_scan_busy and not self.busy
+              and not self._active_aug_session):
+            self._probe_pillar(pending, clock)
 
     def _reset_match_progress(self, reason="user_new_match"):
         """Reset per-match state (target comp, owned augments, excluded comps, collab, timeline)."""
@@ -2866,6 +2941,10 @@ def main(resume=None, auto_capture=False):
         from ..tw_session import SessionTracker
         session = SessionTracker()
     window = QtApp(resume=resume, auto_capture=auto_capture, session=session)
+    if session and session.match and session.match == os.getenv('TDE_TW_RESUME_MATCH'):
+        target = os.getenv('TDE_TW_RESUME_TARGET')
+        if target:
+            window.set_target_comp(target)
     if os.getenv('TDE_TW_MINIMIZED') == '1':
         window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         window.showMinimized()

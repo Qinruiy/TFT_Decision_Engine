@@ -1,0 +1,369 @@
+"""Opt-in TW advice. Only locally defined choices can reach the overlay."""
+import base64
+import http.client
+import io
+import json
+import os
+import queue
+import re
+import threading
+import time
+
+from urllib.parse import urlsplit
+
+from . import diagnostics as debug
+from .data import DATA
+
+
+def _connection():
+    proxy = os.getenv('TYPESAFE_API_PROXY')
+    if proxy is None:
+        try:
+            proxy = (DATA / 'config/jev-proxy.txt').read_text(encoding='utf-8-sig')
+        except FileNotFoundError:
+            proxy = ''
+    proxy = proxy.strip()
+    if not proxy or proxy.lower() == 'direct':
+        return http.client.HTTPSConnection('api.typesafe.ai', timeout=4)
+    url = urlsplit(proxy if '://' in proxy else 'http://' + proxy)
+    if (url.scheme != 'http' or not url.hostname or url.username is not None
+            or url.path not in ('', '/') or url.query or url.fragment or url.port == 0):
+        raise ValueError('Invalid TypeSafe HTTP proxy')
+    conn = http.client.HTTPSConnection(url.hostname, url.port or 80, timeout=4)
+    conn.set_tunnel('api.typesafe.ai', 443)
+    return conn
+
+
+def request(body):
+    headers = {'Authorization': 'Bearer ' + os.environ['TYPESAFE_API_KEY'].strip(),
+               'Content-Type': 'application/json'}
+    if body.get('assets'):
+        headers['TypeSafe-Danger-Zone-Images'] = 'true'
+    conn = _connection()
+    try:
+        conn.request('POST', '/v1/systemone', json.dumps(body, ensure_ascii=False).encode(), headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ConnectionError(response.status)
+        return json.loads(response.read(65536))
+    finally:
+        conn.close()
+
+
+def choice(prompt, options):
+    return {'type': 'choice', 'instructions': prompt + ' 資料不足請選 unknown。',
+            'criteria': {**options, 'unknown': '證據不足或沒有合適選項'}}
+
+
+def experience(scan):
+    # TW HUD joins the level and XP without a separator, e.g. 級810/68.
+    level = scan.get('level')
+    raw = (scan.get('hud_raw') or {}).get('level_alt') or {}
+    if not isinstance(level, int) or not 1 <= level <= 10 or (raw.get('score') or 0) < .90:
+        return None
+    match = re.fullmatch(rf'(?:等)?級{level}(\d{{1,3}})/(\d{{1,3}})', (raw.get('text') or '').replace(' ', ''))
+    if match:
+        xp, total = map(int, match.groups())
+        if 0 <= xp < total <= 200:
+            return total - xp
+    return None
+
+
+def roster_stars(scan):
+    roster = set(scan.get('roster_ids') or ())
+    return {uid: count for uid, count in (scan.get('roster_stars') or {}).items()
+            if uid in roster and count in (1, 2, 3, 4)}
+
+
+def plan(scan, payload, cat, owned, goal, target):
+    """Project a small allowlist. Never serialize the scan, player data or UI."""
+    mode = payload.get('mode')
+    stage = scan.get('stage') or ''
+    if mode not in ('locked', 'comps', 'augments') or not re.fullmatch(r'[2-9]-[1-9]', stage):
+        return None
+    name = cat.display_name
+    def augment(uid):
+        desc = (cat.tw_descriptions or {}).get(uid) or cat.entities['augments'].get(uid, {}).get('description', '')
+        return name(uid) + ' ' + re.sub(r'<[^>]*>|\s+', '', desc or '')[:180]
+
+    state = {'game': '聯盟戰棋', 'season': cat.season, 'stage': stage, 'goal': goal,
+             'level': scan.get('level'), 'gold': scan.get('gold'),
+             'last_combat_roster': [name(x) for x in scan.get('roster_ids') or ()],
+             'roster_cached': bool(scan.get('roster_cached')),
+             'traits': [name(t['id']) for t in scan.get('traits') or () if t.get('id') and t.get('active', True)],
+             'equipped': sorted(name(x) for x in scan.get('equipped_items') or ()),
+             'inventory': sorted(name(x) for x in scan.get('inventory_items') or ()),
+             'augments': [augment(x) for x in owned]}
+    stars = roster_stars(scan)
+    if stars:
+        state['last_known_stars'] = {name(uid): count for uid, count in stars.items()}
+    remaining = experience(scan)
+    if remaining is not None:
+        state['xp_to_next_level'] = remaining
+    if target:
+        state['locked_team'] = [name(x) for x in target.get('units', [])]
+        if state['last_combat_roster']:
+            state['target_overlap'] = sorted(set(state['locked_team']) & set(state['last_combat_roster']))
+    questions, labels = {}, {}
+    def add(key, prompt, pairs):
+        labels[key] = {f'c{i}': title for i, (title, _) in enumerate(pairs)}
+        questions[key] = {
+            'type': 'choice',
+            'instructions': prompt + ' 比較已知條件下的相對適配性，無法區分或都不適合才選 unknown。',
+            'criteria': {**{f'c{i}': desc for i, (_, desc) in enumerate(pairs)},
+                         'unknown': '選項不適用或沒有判斷依據'},
+        }
+
+    if mode == 'augments':
+        ids = [x['id'] for x in payload.get('items', []) if x.get('id') in cat.entities['augments']]
+        if len(set(ids)) != 3 or set(ids).intersection(owned):
+            return None
+        evidence = {row['id']: str(row.get('fit_summary') or '')[:120] for row in payload['items']}
+        add('augment', '依據效果、階段與鎖定陣容，哪個增幅提供的效益最直接？',
+            [('增幅 ' + name(x), augment(x) + ' ' + evidence[x]) for x in ids])
+    else:
+        level, gold = state['level'], state['gold']
+        if not level or gold is None:
+            return None
+        if mode == 'comps':
+            teams = []
+            for row in payload.get('items', [])[:3]:
+                core = [name(u['id']) for u in row.get('key_units', []) if u.get('id')]
+                if core:
+                    title = ' / '.join(core[:2])
+                    overlap = sorted(set(core) & set(state['last_combat_roster']))
+                    evidence = f'，上次統計已有 {overlap}' if state['last_combat_roster'] else ''
+                    teams.append(('陣容 ' + title, f"{core}，節奏 {row.get('pace_badge')}，本機適配 {row.get('fit_pct')}%" + evidence))
+            if len(teams) > 1:
+                add('team', '比較裝備、轉陣成本、羈絆與目標，優先考慮哪組核心？', teams)
+        detail = payload.get('default_detail') or {}
+        if mode == 'locked':
+            state['local_plan'] = detail.get('pacing_hint')
+            crafts = []
+            for it in (detail.get('craftable_now') or [])[:4]:
+                if not it.get('id'):
+                    continue
+                title = name(it['id'])
+                recipe = ' + '.join(name(uid) for uid in it.get('component_ids') or [])
+                carrier = cat.resolve(it.get('for_unit'), 'champions') if it.get('for_unit') else None
+                role = it.get('role') or ''
+                carrier_name = name(carrier) if carrier else ''
+                label = '合成 ' + title + (' → ' + carrier_name if carrier_name else '')
+                crafts.append((label, f'{recipe} 合成 {title}，預定給 {role} {carrier_name}'))
+            if crafts:
+                add('craft', '哪個合成選項最有利於目前的鎖定陣容？', crafts + [('保留散件', '等待核心裝備')])
+        actions = [('保留金錢', '存錢等待下一波')]
+        if gold >= 4 and level < 10:
+            actions.append(('優先買經驗值', '提高等級，擴充陣容'))
+        if gold >= 2:
+            actions.append(('優先刷新商店', '補齊陣容或提升星等'))
+        if len(actions) > 1:
+            add('tempo', '依照階段、金錢、升級所需經驗、已知星等與陣容進度選擇下一步。統計名單可能過期。勿假設血量、連敗或未看見的棋子。', actions)
+    if not questions:
+        return None
+    return {'model': 'jev-latest', 'state': state, 'questions': questions}, labels
+
+
+def render(response, labels, diagnostics=None):
+    lines = []
+    for key, options in labels.items():
+        answer = response.get('answers', {}).get(key) or {}
+        pick = answer.get('choice')
+        confidence = answer.get('confidence')
+        scores = answer.get('probabilities') or {}
+        valid = set(options) | {'unknown'}
+        probs = {k: v for k, v in scores.items() if k in valid and type(v) in (int, float) and 0 <= v <= 1}
+        best = probs.get(pick, 0)
+        margin = best - max((v for k, v in probs.items() if k != pick), default=0)
+        if (answer.get('type') != 'choice' or pick not in valid or type(confidence) not in (float, int)
+                or not 0 <= confidence <= 1):
+            reason = 'invalid'
+        elif pick == 'unknown':
+            reason = 'unknown'
+        elif confidence >= (0.85 if key == 'shop' else 0.55):
+            reason = 'accepted'
+            lines.append(options[pick])
+        elif key != 'shop' and probs.keys() == valid and best >= .50 and margin >= .15:
+            reason = 'reference'
+            lines.append('參考：' + options[pick])
+        else:
+            reason = 'uncertain'
+        if diagnostics is not None:
+            diagnostics[key] = dict(reason=reason, choice=pick if pick in valid else None,
+                                    confidence=confidence if reason != 'invalid' else None, probabilities=probs)
+    return ' · '.join(lines)
+
+
+def shop_crop(frame, scan):
+    """Return only an unresolved shop name bar from a foreground game window."""
+    from .board_scanner import SHOP_CARD_W_H, SHOP_CENTER_CX, SHOP_STEP_H, SHOP_NAME_W_H, load_calibration
+    if not frame.info.get('tde_window_capture') or scan.get('augment_choices'):
+        return None
+    units = scan.get('shop_units') or []
+    if sum(bool(x) for x in units) < 2:
+        return None
+    cal = load_calibration()
+    w, h = frame.size
+    scale = cal['shop_w_scale']
+    for i, (raw, uid) in enumerate(zip(scan.get('shop_raw') or [], units)):
+        if i >= 5 or uid or not re.search(r'[一-龥]', raw or ''):
+            continue
+        x = round(w * (.5 + cal['shop_dx']) + h * (SHOP_CENTER_CX +
+                  ((i - 2) * SHOP_STEP_H - SHOP_CARD_W_H / 2) * scale))
+        y = round((.963 + cal['shop_dy']) * h)
+        width, height = round(SHOP_NAME_W_H * scale * h), round(.031 * h)
+        if .1*w < x < .9*w and .9*h < y < h and 0 < width < .2*w:
+            return (i, raw, tuple(units)), frame.crop((x, y, x + width, y + height))
+    return None
+
+
+def add_review(body, labels, review, cat):
+    (slot, raw, _), image = review
+    names = [cat.display_name(uid) for uid in cat.entities['champions']]
+    names = sorted({s for s in names if set(s).intersection(raw)})[:8]
+    if not names:
+        return
+    data = io.BytesIO()
+    image.convert('RGB').save(data, format='PNG')
+    ref = 'fe7132a9-label'
+    body['assets'] = {ref: {'type': 'image', 'format': 'png',
+                            'data_base64': base64.b64encode(data.getvalue()).decode('ascii')}}
+    body['state']['label'] = ref
+    options = {f'u{i}': s for i, s in enumerate(names)}
+    body['questions']['shop'] = choice('只依照 label 圖片辨識商店名稱，模糊或不符請選 unknown。', options)
+    labels['shop'] = {k: f'推測第 {slot+1} 格 {v}' for k, v in options.items()}
+
+
+class Advisor:
+    """One background call at a time. UI thread owns all policy and freshness checks."""
+    def __init__(self, send=request):
+        self.send = send
+        self.vision = os.getenv('TDE_JEV_VISION') == '1'
+        self.blocked = False
+        self.results = queue.SimpleQueue()
+        self.pending = None
+        self.reset()
+
+    @classmethod
+    def configured(cls):
+        if os.getenv('TDE_JEV') == '1' and os.getenv('TYPESAFE_API_KEY', '').strip():
+            return cls()
+        return None
+
+    def reset(self):
+        self.match = object()
+        self.used = 0
+        self.sent = set()
+        self.next_call = 0
+        self.last_event = None
+        self.augment_calls = {}
+        self.current = self.visible = None
+        self.last_scan = None
+        self.notice = ''
+        self.live = self.review = self.last_crop_key = None
+        self.backoff = 0
+
+    def observe(self, scan, crop):
+        self.live = scan
+        key = crop[0] if crop and self.vision else None
+        self.review = crop if key and key == self.last_crop_key else None
+        self.last_crop_key = key
+
+    def _run(self, token, body, labels):
+        details = {}
+        try:
+            response = self.send(body)
+            text = render(response, labels, details)
+            usage = response.get('usage') or {}
+            status = 'ok' if text else 'abstain'
+            tokens = int(usage.get('input_tokens', 0)) + int(usage.get('output_tokens', 0))
+        except ConnectionError as exc:
+            code = exc.args[0] if exc.args else None
+            status = f'http_{code}' if type(code) is int else 'network'
+            text, tokens = '', 0
+        except Exception as exc:
+            text, tokens, status = '', 0, type(exc).__name__
+        self.results.put((token, text, status, tokens, details))
+
+    def _drain(self, now):
+        while not self.results.empty():
+            token, text, status, tokens, details = self.results.get_nowait()
+            self.pending = None
+            match, key, started = token
+            if status in ('http_401', 'http_403', 'http_451'):
+                self.blocked = True
+                self.notice = ('Jev 目前未在此地區提供服務，已使用本機建議。' if status == 'http_451'
+                               else 'Jev 授權失敗，已使用本機建議。')
+            if match is not self.match:
+                continue
+            fresh = key == self.current and now - started <= 6
+            debug.record('jev.result', status=status, fresh=fresh, tokens=tokens, decisions=details,
+                         mode=key[0], stage=key[1],
+                         elapsed_ms=round((now - started) * 1000))
+            if status not in ('ok', 'abstain'):
+                self.backoff = now + 45
+            if text and fresh:
+                self.visible = (key, text, now + (10 if key[0] == 'augments' else 25))
+
+    def advise(self, scan, payload, cat, owned, goal, target, *, now=None):
+        now = time.monotonic() if now is None else now
+        mode = payload.get('mode')
+        offers = tuple(i.get('id') for i in payload.get('items', [])[:3])
+        crafts = tuple(i.get('id') for i in (payload.get('default_detail') or {}).get('craftable_now') or [])
+        review = self.review if mode in ('locked', 'comps') else None
+        if review and review[0][2] != tuple(scan.get('shop_units') or ()):
+            review = None
+        gold = scan.get('gold') or 0
+        identity = (mode, scan.get('stage'), (target or {}).get('id'), goal, tuple(owned), offers, crafts,
+                    tuple(sorted(t['id'] for t in scan.get('traits') or [] if t.get('id') and t.get('active', True))),
+                    scan.get('level'), gold if gold < 10 else gold // 10 + 10, review[0] if review else None,
+                    tuple(sorted(scan.get('inventory_items') or ())), tuple(scan.get('roster_ids') or ()),
+                    tuple(sorted(scan.get('equipped_items') or ())))
+        stage = scan.get('stage') or ''
+        identity += (experience(scan), tuple(sorted(roster_stars(scan).items())))
+        if mode == 'augments':
+            # The modal covers the HUD. Ignore OCR drift and local ranking order.
+            identity = (mode, stage, (target or {}).get('id'), goal, tuple(owned),
+                        tuple(sorted(x for x in offers if x)))
+        if identity != self.current:
+            self.visible = None
+            self.current = identity
+        self._drain(now)
+        if self.visible and now < self.visible[2]:
+            return self.visible[1]
+        if self.blocked or self.pending or now < self.backoff or self.used >= 24 or identity in self.sent:
+            return ''
+        if mode != 'augments' and (now < self.next_call or self.used >= 20):
+            return ''
+        # Leave at least eight requests available from stage 5 onwards.
+        if mode == 'augments' and self.augment_calls.get(stage, 0) >= 3:
+            return ''
+        if stage[:1] in ('2', '3', '4') and self.used >= {'2': 6, '3': 11, '4': 16}[stage[0]]:
+            return ''
+        # Ignore routine rounds and small gold changes. Preserve calls for new decisions.
+        event = (stage.split('-')[0], mode, (target or {}).get('id'), goal, tuple(owned),
+                 scan.get('level'), crafts, tuple(scan.get('roster_ids') or ()))
+        if mode != 'augments' and self.last_event == event and not review:
+            return ''
+        # Ordinary shop refreshes never trigger cloud requests.
+        if self.last_scan is scan and mode != 'augments' and not review:
+            return ''
+        self.last_scan = scan
+        job = plan(scan, payload, cat, owned, goal, target)
+        if not job:
+            return ''
+        body, labels = job
+        if review:
+            add_review(body, labels, review, cat)
+        token = (self.match, identity, now)
+        self.pending = token
+        self.used += 1
+        self.sent.add(identity)
+        self.backoff = now + 2
+        if mode == 'augments':
+            self.augment_calls[stage] = self.augment_calls.get(stage, 0) + 1
+        else:
+            self.last_event = event
+            self.next_call = now + 40
+        threading.Thread(target=self._run, args=(token, body, labels), daemon=True, name='jev.advice').start()
+        return ''

@@ -215,7 +215,7 @@ class GameFrames:
             self._shutdown = True
             self._stop()
 
-    def grab(self, window, width, height):
+    def grab(self, window, width, height, *, offset=(0, 0)):
         with self._lock:
             if self._shutdown:
                 raise ValueError('捕获服务已关闭')
@@ -229,11 +229,26 @@ class GameFrames:
                 self._open(window)
             self.last_request = time.monotonic()
             ready, frames = threading.Event(), []
-            self._pending.append((ready, frames, origin.x - bounds.left, origin.y - bounds.top, width, height))
+            self._pending.append((ready, frames, origin.x - bounds.left + offset[0],
+                                  origin.y - bounds.top + offset[1], width, height))
             if not ready.wait(1.5) or not frames:
                 self._stop()
                 raise ValueError('未取得完整的游戏窗口，请恢复游戏窗口后重试')
             return frames[0]
+
+    def foreground_strip(self, window, rel_box):
+        """Use game pixels only: desktop capture includes the assistant's highlight borders."""
+        if not is_foreground(window):
+            return None, None
+        rect = wintypes.RECT()
+        if not ctypes.windll.user32.GetClientRect(wintypes.HWND(window.handle), ctypes.byref(rect)):
+            return None, None
+        w, h = rect.right, rect.bottom
+        x, y, right, bottom = (round(v * scale) for v, scale in zip(rel_box, (w, h, w, h)))
+        if not (0 <= x < right <= w and 0 <= y < bottom <= h):
+            return None, None
+        strip = self.grab(window, right-x, bottom-y, offset=(x, y))
+        return (strip, (w, h)) if is_foreground(window) else (None, None)
 
     def foreground_frame(self, window):
         if not is_foreground(window):
@@ -249,6 +264,8 @@ class GameFrames:
         if not is_foreground(window):
             self.close()
             raise ValueError('截图期间切出了游戏，已丢弃该画面')
+        if isinstance(image, Image.Image):
+            image.info['tde_window_capture'] = True
         return image
 
 

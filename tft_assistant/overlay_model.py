@@ -3436,7 +3436,10 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
             detail, role_gear, units, three_star_ids, sub_bottom, gear_hints, pacing = _build_comp_detail(
                 tid, details, entry, cand, scan, catalog, t_source, is_target=True, slams=None
             )
-            board_ids = _infer_board_ids(scan)
+            roster_scan = scan
+            if scan.get('roster_ids'):
+                roster_scan = dict(scan, recap_units=[{'id': uid} for uid in scan['roster_ids']])
+            board_ids = _infer_board_ids(roster_scan)
             three_set = set(three_star_ids)
             unit_stars = _confirmed_unit_stars(scan)
             early_shop_ids = list(detail.get("early_shop_ids") or [])
@@ -3480,6 +3483,8 @@ def build_overlay_payload(scan, catalog, *, source="metatft", goal="win", target
                     + ("…" if len(missing_roster) > 4 else "")
                     if missing_roster else f"成型 {owned_cnt}/{total_cnt} · 阵容已齐"
                 )
+                if scan.get('roster_cached'):
+                    roster_progress_line = f"上次統計 · {roster_progress_line}"
             else:
                 roster_progress_line = None
 
