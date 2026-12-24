@@ -13,8 +13,12 @@ All helpers here are side-effect free unless they mutate a ``DecisionPipeline``
 instance.  No code in this module reads game memory, injects input, captures
 network traffic or performs any I/O.
 """
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+import math
+
+MAX_PHASE_HISTORY = 256
 
 
 class Phase(str, Enum):
@@ -87,6 +91,20 @@ class JevTriggerDecision:
 
 
 @dataclass(frozen=True)
+class ShopScanPayload:
+    """Validated shop-scan queue entry (all 5 slots and raw labels checked)."""
+
+    shop_units: tuple
+    shop_raw: tuple
+    fingerprint: object
+    layout: str
+    elapsed: float
+    generation: int
+    error: object = None
+    shop_upgrade_ready: tuple | None = None
+
+
+@dataclass(frozen=True)
 class RenderResult:
     """Structured pipeline output consumed by overlay refresh/tests."""
 
@@ -97,6 +115,8 @@ class RenderResult:
     warning: str = ""
     payload_present: bool = False
     has_capture_warning: bool = False
+    jev_gate_hit: bool = False
+    jev_dispatched: bool = False
 
 
 def parse_stage_tuple(stage):
@@ -290,6 +310,84 @@ def decide_scan_interval(*, confirming=False, active_aug_session=None,
     return 5.0
 
 
+def validate_shop_scan_result(item_tuple):
+    """Validate a shop-OCR queue entry before it may touch fingerprint/board state.
+
+    Malformed entries (non-sequence, wrong arity, wrong slot count/types, bad raw
+    labels, bad layout/fingerprint or bad upgrade-ready flags) fail closed and
+    return ``None`` so callers discard them without side effects.
+    """
+    if not isinstance(item_tuple, (tuple, list)):
+        return None
+    if len(item_tuple) not in (6, 7):
+        return None
+    if len(item_tuple) == 7:
+        shop_units, shop_raw, fp_or_layout, elapsed, generation, error, upgrade = item_tuple
+    else:
+        shop_units, shop_raw, fp_or_layout, elapsed, generation, error = item_tuple
+        upgrade = None
+    if type(generation) is not int:
+        return None
+    if type(elapsed) not in (int, float) or isinstance(elapsed, bool):
+        return None
+    try:
+        elapsed_value = float(elapsed)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(elapsed_value) or elapsed_value < 0:
+        return None
+    if error is not None:
+        if type(error) is not str or not error:
+            return None
+        if shop_units is not None or shop_raw is not None or fp_or_layout is not None:
+            return None
+        if upgrade is not None:
+            return None
+        return ShopScanPayload((), (), None, "pvp", elapsed_value, generation, error, None)
+    if not isinstance(shop_units, (list, tuple)) or len(shop_units) != 5:
+        return None
+    units = []
+    for unit in shop_units:
+        if unit is None:
+            units.append(None)
+        elif type(unit) is str and unit.strip():
+            units.append(unit)
+        else:
+            return None
+    if not isinstance(shop_raw, (list, tuple)) or len(shop_raw) != 5:
+        return None
+    raw = []
+    for label in shop_raw:
+        if type(label) is not str:
+            return None
+        raw.append(label)
+    if fp_or_layout is None:
+        fingerprint = None
+        layout = "pvp"
+    elif type(fp_or_layout) is str:
+        if fp_or_layout != "pvp":
+            return None
+        fingerprint = None
+        layout = "pvp"
+    elif isinstance(fp_or_layout, (dict, int, bool, list, tuple)):
+        return None
+    elif hasattr(fp_or_layout, "shape"):
+        fingerprint = fp_or_layout
+        layout = "pvp"
+    else:
+        return None
+    if upgrade is not None:
+        if not isinstance(upgrade, (list, tuple)) or len(upgrade) != 5:
+            return None
+        if not all(type(flag) is bool for flag in upgrade):
+            return None
+        upgrade = tuple(upgrade)
+    return ShopScanPayload(
+        tuple(units), tuple(raw), fingerprint, layout, elapsed_value,
+        generation, None, upgrade,
+    )
+
+
 def _new_match_from_epochs(previous_match, previous_epoch, match, current_epoch, paused):
     if type(previous_epoch) is int and type(current_epoch) is int:
         return bool(current_epoch != previous_epoch and match is not None)
@@ -369,7 +467,9 @@ class DecisionPipeline:
         self._shop_retry_attempts = 0
         self.last_session_decision = None
         self.last_render = None
-        self.transitions = []
+        self.transitions = deque(maxlen=MAX_PHASE_HISTORY)
+        self.jev_gate_hits = 0
+        self.jev_dispatches = 0
 
     # -- phase helpers ---------------------------------------------------
     def _set_phase(self, phase):
@@ -457,6 +557,7 @@ class DecisionPipeline:
         return self.phase
 
     def render(self, *, rendered=False, should_show=False, jev_triggered=False,
+               jev_gate_hit=None, jev_dispatched=False,
                warning="", payload_present=False):
         # Keep the circuit-breaker phase visible while paused/uncertain; active
         # frames finish in the explicit RENDER phase.
@@ -467,14 +568,20 @@ class DecisionPipeline:
         else:
             final_phase = Phase.RENDER
         self._set_phase(final_phase)
+        gate_hit = bool(jev_triggered if jev_gate_hit is None else jev_gate_hit)
+        dispatched = bool(jev_dispatched)
+        if dispatched:
+            self.jev_dispatches += 1
         result = RenderResult(
             phase=final_phase,
             rendered=bool(rendered),
             should_show=bool(should_show),
-            jev_triggered=bool(jev_triggered),
+            jev_triggered=gate_hit,
             warning=str(warning or ""),
             payload_present=bool(payload_present),
             has_capture_warning=bool(warning and "警告" in str(warning)),
+            jev_gate_hit=gate_hit,
+            jev_dispatched=dispatched,
         )
         self.last_render = result
         return result
@@ -593,4 +700,5 @@ class DecisionPipeline:
         if scan_age is None or not (0 <= float(scan_age) < float(max_age)):
             return JevTriggerDecision(False, "scan_too_old")
         self.mark_jev_trigger()
+        self.jev_gate_hits += 1
         return JevTriggerDecision(True, "allowed")

@@ -151,6 +151,7 @@ class MatchAuditRegressionTests(unittest.TestCase):
             win = QtApp(start_hotkeys=False)
             try:
                 win._active_match_state_path = lambda: state_file
+                win._strategy_config_path = lambda: Path(tmpdir) / "config" / "strategy.json"
                 # 1. Single stage=None level=1 frame at Stage 5-6 must NOT wipe locked comp!
                 win.state.target_comp = "431004"
                 win._match_peak_stage = (5, 6)
@@ -437,6 +438,9 @@ class MatchAuditRegressionTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         win = QtApp(start_hotkeys=False)
         try:
+            cfg_dir = tempfile.TemporaryDirectory(prefix="tde-audit-cfg-")
+            self.addCleanup(cfg_dir.cleanup)
+            win._strategy_config_path = lambda: Path(cfg_dir.name) / "config" / "strategy.json"
             win._apply_board_scan(
                 {
                     "stage": "4-2", "level": 7, "gold": 60, "traits": [], "equipped_items": [],

@@ -8,6 +8,7 @@ from pathlib import Path
 from queue import Queue
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -18,12 +19,14 @@ from PIL import Image
 from tft_assistant import capture, jev
 from tft_assistant.data import DATA, DataStore
 from tft_assistant.decision_pipeline import (
+    MAX_PHASE_HISTORY,
     DecisionPipeline,
     Phase,
     decide_session_change,
     is_empty_lobby_frame,
     is_new_match_transition,
     is_suspected_scout_frame,
+    validate_shop_scan_result,
 )
 from tft_assistant.overlay_model import DEFAULT_OVERLAY_PREFS
 from tft_assistant.tw_session import SessionTracker
@@ -132,10 +135,15 @@ class DecisionPipelineTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
-    def _real_app(self, *, session=None, env=None):
+    def _real_app(self, *, session=None, env=None, config_path=None):
         from tft_assistant.qt_ui import app as app_module
         from tft_assistant.qt_ui.app import QtApp
 
+        if config_path is None:
+            cfg_tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="tde-pipeline-cfg-"))
+            config_path = Path(cfg_tmp) / "config" / "strategy.json"
+        else:
+            config_path = Path(config_path)
         values = {
             "QT_QPA_PLATFORM": "offscreen",
             "TDE_TW": "1",
@@ -151,16 +159,20 @@ class DecisionPipelineTests(unittest.TestCase):
         self.enterContext(patch("tft_assistant.qt_ui.app.load_overlay_prefs",
                                 return_value=dict(DEFAULT_OVERLAY_PREFS)))
         self.enterContext(patch("tft_assistant.qt_ui.app.save_overlay_prefs"))
-        self.enterContext(patch.object(QtApp, "save_strategy"))
         self.enterContext(patch.object(QtApp, "_ensure_visual_assets", lambda self, catalog: None))
         self.enterContext(patch.object(QtApp, "prepare_board_scanner", lambda self: None))
         self.enterContext(patch.object(app_module.debug, "record", lambda *a, **kw: None))
         self.enterContext(patch.object(app_module.debug, "get_log", lambda: None))
         self.enterContext(patch("tft_assistant.capture.is_foreground", return_value=True))
         from PySide6.QtCore import QTimer
+
+        class _TempConfigQtApp(QtApp):
+            def _strategy_config_path(self):
+                return config_path
+
         # Avoid lingering singleShot callbacks bound to closed windows at test exit.
         with patch.object(QTimer, "singleShot", lambda *a, **kw: None):
-            win = QtApp(start_hotkeys=False, session=session)
+            win = _TempConfigQtApp(start_hotkeys=False, session=session)
         self.addCleanup(self._close_app, win)
         for name in ("_auto_timer", "_shop_timer", "_drain_timer", "_aug_cursor_timer", "_update_timer"):
             timer = getattr(win, name, None)
@@ -227,19 +239,29 @@ class DecisionPipelineTests(unittest.TestCase):
         self.assertTrue(allowed.allowed)
         self.assertEqual(pipeline.phase, Phase.JEV_TRIGGER)
         result = pipeline.render(
-            rendered=True, should_show=True, jev_triggered=True,
-            warning="", payload_present=True,
+            rendered=True, should_show=True, jev_gate_hit=True,
+            jev_dispatched=False, warning="", payload_present=True,
         )
         self.assertEqual(result.phase, Phase.RENDER)
         self.assertEqual(pipeline.phase, Phase.RENDER)
+        self.assertTrue(result.jev_gate_hit)
         self.assertTrue(result.jev_triggered)
+        self.assertFalse(result.jev_dispatched)
         self.assertFalse(result.has_capture_warning)
+        self.assertEqual(pipeline.jev_gate_hits, 1)
+        self.assertEqual(pipeline.jev_dispatches, 0)
         expected = [
             Phase.PAUSED, Phase.UNCERTAIN, Phase.CAPTURE, Phase.OCR_SCAN,
             Phase.SELF_VERIFY, Phase.RULE_DECIDE, Phase.JEV_TRIGGER, Phase.RENDER,
         ]
         indices = [pipeline.transitions.index(phase) for phase in expected]
         self.assertEqual(indices, sorted(indices))
+        # Phase history is explicitly bounded for long matches.
+        for _ in range(MAX_PHASE_HISTORY * 3):
+            pipeline.begin_ocr()
+            pipeline.begin_self_verify()
+        self.assertEqual(len(pipeline.transitions), MAX_PHASE_HISTORY)
+        self.assertEqual(pipeline.transitions[-1], pipeline.phase)
 
         # Pure session decision table: same-match pause/uncertainty never resets budget.
         self.assertIsNone(decide_session_change("m1", False, 1, "m1", False, 1, False))
@@ -447,6 +469,10 @@ class DecisionPipelineTests(unittest.TestCase):
             self.assertEqual(win._decision_pipeline.phase, Phase.RENDER)
             self.assertIn(Phase.JEV_TRIGGER, win._decision_pipeline.transitions)
             self.assertTrue(win._last_pipeline_render.jev_triggered)
+            self.assertTrue(win._last_pipeline_render.jev_gate_hit)
+            self.assertTrue(win._last_pipeline_render.jev_dispatched)
+            self.assertEqual(win._decision_pipeline.jev_gate_hits, 1)
+            self.assertEqual(win._decision_pipeline.jev_dispatches, 1)
             deadline = time.time() + 3
             while win.jev.results.empty() and time.time() < deadline:
                 time.sleep(0.01)
@@ -536,6 +562,241 @@ class DecisionPipelineTests(unittest.TestCase):
             self.assertFalse(win._last_pipeline_render.has_capture_warning)
         finally:
             win.overlay = original_overlay
+
+    def test_strategy_config_real_save_and_reload_with_temp_path(self):
+        prod_config = DATA / "config" / "strategy.json"
+        prod_before = prod_config.read_bytes() if prod_config.is_file() else None
+        with tempfile.TemporaryDirectory(prefix="tde-pipeline-strategy-") as td:
+            config_path = Path(td) / "config" / "strategy.json"
+            win = self._real_app(session=None, env={"TDE_TW": "0", "TDE_JEV": "0"},
+                                 config_path=config_path)
+            self.assertEqual(win.state.comp_goal, "placement")
+            target = {"id": "431005", "season": win.catalog.season, "patch": win.catalog.patch}
+            win.state.comp_goal = "win"
+            win.saved_target = dict(target)
+            win.save_strategy()
+            self.assertTrue(config_path.is_file())
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"goal": "win", "target": target})
+
+            # A fresh real app instance reads the temp config back from disk.
+            reloaded = self._real_app(session=None, env={"TDE_TW": "0", "TDE_JEV": "0"},
+                                      config_path=config_path)
+            self.assertEqual(reloaded.state.comp_goal, "win")
+            # Fresh startup keeps the saved target unlocked, but persisted goal reloads.
+            self.assertIsNone(reloaded.saved_target)
+            # set_comp_goal performs a real save through the same temp path.
+            reloaded.set_comp_goal("top4")
+            self.assertEqual(json.loads(config_path.read_text(encoding="utf-8"))["goal"], "top4")
+            reloaded_again = self._real_app(session=None, env={"TDE_TW": "0", "TDE_JEV": "0"},
+                                            config_path=config_path)
+            self.assertEqual(reloaded_again.state.comp_goal, "top4")
+        # Production data/config/strategy.json was never created or modified.
+        if prod_before is None:
+            self.assertFalse(prod_config.exists())
+        else:
+            self.assertEqual(prod_config.read_bytes(), prod_before)
+
+    def test_drain_shop_scan_rejects_malformed_payloads_before_state_mutation(self):
+        import numpy as np
+
+        session = SimpleNamespace(match="fake-match", paused=False, phase="InGame",
+                                  uncertain=False, poll=lambda: None)
+        win = self._real_app(session=session, env={"TDE_JEV": "0", "TDE_TW": "1"})
+        win.capture_generation = 9
+        win.shop_scan_busy = True
+        win.detected_layout = "pvp"
+        board_before = {
+            "stage": "3-2", "level": 7, "gold": 40,
+            "shop_units": ["DA_Yone19"] * 5,
+            "shop_raw": ["犽凝"] * 5,
+            "shop_upgrade_ready": [False] * 5,
+        }
+        win.last_board_scan = json.loads(json.dumps(board_before))
+        fp_sentinel = np.full((10, 80), 7, dtype=np.int16)
+        win._last_shop_fingerprint = fp_sentinel
+        pipeline = win._decision_pipeline
+        pipeline.reset_shop_retry()
+        primed = pipeline.verify_shop_ocr([None] * 5, ["DA_Yone19"] * 5, session_active=True)
+        self.assertTrue(primed.retry_allowed)
+        self.assertEqual(pipeline._shop_retry_attempts, 1)
+        self.assertTrue(pipeline.shop_retry_pending)
+        win._shop_retry = True
+
+        gen = win.capture_generation
+        units = ["DA_TwistedFate19", None, None, None, None]
+        raw = ["逆命", "", "", "", ""]
+        invalid_payloads = [
+            123,
+            "not-a-tuple",
+            {"shop_units": units},
+            [],
+            [None] * 6,
+            (None,) * 8,
+            (units[:4], raw, None, 1.0, gen, None),
+            ([None] * 5 + ["x"], raw, None, 1.0, gen, None),
+            ("not-a-list", raw, None, 1.0, gen, None),
+            ([1, None, None, None, None], raw, None, 1.0, gen, None),
+            ([{"id": "DA_TwistedFate19"}, None, None, None, None], raw, None, 1.0, gen, None),
+            (["", None, None, None, None], raw, None, 1.0, gen, None),
+            (units, raw[:4], None, 1.0, gen, None),
+            (units, raw + ["extra"], None, 1.0, gen, None),
+            (units, [1, "", "", "", ""], None, 1.0, gen, None),
+            (units, [{"x": 1}, "", "", "", ""], None, 1.0, gen, None),
+            (units, [None, "", "", "", ""], None, 1.0, gen, None),
+            (units, raw, 123, 1.0, gen, None),
+            (units, raw, {"fp": 1}, 1.0, gen, None),
+            (units, raw, "bad-layout", 1.0, gen, None),
+            (units, raw, None, -1.0, gen, None),
+            (units, raw, None, "1.0", gen, None),
+            (units, raw, None, 1.0, "9", None),
+            (units, raw, None, 1.0, True, None),
+            (units, raw, None, 1.0, gen, {"error": "bad"}),
+            (units, raw, None, 1.0, gen, None, [False] * 4),
+            (units, raw, None, 1.0, gen, None, [1] * 5),
+        ]
+        for bad in invalid_payloads:
+            with self.subTest(payload=repr(bad)[:60]):
+                self.assertIsNone(validate_shop_scan_result(bad))
+                win.shop_scan_busy = True
+                win.shop_scan_results.put(bad)
+                win.drain_shop_scan()
+                self.assertIs(win._last_shop_fingerprint, fp_sentinel)
+                self.assertEqual(win.last_board_scan, board_before)
+                self.assertEqual(win.detected_layout, "pvp")
+                self.assertIs(win._shop_retry, True)
+                self.assertTrue(pipeline.shop_retry_pending)
+                self.assertEqual(pipeline._shop_retry_attempts, 1)
+                self.assertFalse(win.shop_scan_busy)
+
+        # Valid 5-slot payload still passes validation and updates fingerprint/board.
+        valid_fp = np.ones((10, 80), dtype=np.int16)
+        valid = (units, raw, valid_fp, 12.0, gen, None, [False] * 5)
+        validated = validate_shop_scan_result(valid)
+        self.assertIsNotNone(validated)
+        self.assertEqual(validated.shop_units, tuple(units))
+        self.assertEqual(validated.shop_raw, tuple(raw))
+        self.assertIs(validated.fingerprint, valid_fp)
+        win.shop_scan_busy = True
+        win.shop_scan_results.put(valid)
+        win.drain_shop_scan()
+        self.assertIs(win._last_shop_fingerprint, valid_fp)
+        self.assertEqual(win.last_board_scan["shop_units"], units)
+        self.assertNotEqual(win.last_board_scan, board_before)
+        self.assertFalse(win._shop_retry)
+        self.assertFalse(pipeline.shop_retry_pending)
+
+    def test_dispatched_jev_thread_cancelled_by_pause_or_uncertain(self):
+        from tft_assistant.qt_ui.app import QtApp
+
+        for mode in ("uncertain", "paused"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory(prefix=f"tde-pipeline-{mode}-") as td:
+                    log = Path(td) / "TFT.log"
+                    log.write_bytes(_marker("Frontend", 5) + _marker("InGame", 10))
+                    tracker = SessionTracker(log)
+                    win = self._real_app(session=tracker, env={
+                        "TDE_TW": "1", "TDE_JEV": "1", "TDE_JEV_VISION": "0",
+                        "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct",
+                    })
+                    entered = threading.Event()
+                    release = threading.Event()
+
+                    def gated_send(body):
+                        entered.set()
+                        if not release.wait(5.0):
+                            raise RuntimeError("test release gate timed out")
+                        return jev.request(body)
+
+                    win.jev = jev.Advisor(gated_send)
+                    factory = Mock()
+                    self.enterContext(patch.object(jev.http.client, "HTTPSConnection", factory))
+                    champions = list(self.catalog.entities["champions"])
+                    scan = {
+                        "stage": "4-2", "level": 8, "gold": 42,
+                        "roster_ids": [champions[0]], "equipped_items": [],
+                        "inventory_items": [], "traits": [], "recap_units": [],
+                        "shop_units": [None] * 5, "elapsed_ms": 80.0,
+                    }
+                    win.overlay_manual_show = True
+                    win.last_board_scan = scan
+                    win.last_board_scan_time = time.monotonic()
+                    win.jev.observe(scan, None)
+                    win.update_overlay()
+                    self.assertTrue(entered.wait(3.0), "worker thread did not reach request gate")
+                    self.assertEqual(win.jev.used, 1)
+                    self.assertIsNotNone(win.jev.pending)
+
+                    if mode == "uncertain":
+                        log.write_bytes(b"")
+                    else:
+                        with log.open("ab") as stream:
+                            stream.write(_marker("EndOfGameSummary", 40))
+                    QtApp._poll_session(win)
+                    self.assertTrue(tracker.paused)
+                    if mode == "uncertain":
+                        self.assertTrue(win._decision_pipeline.uncertain)
+                        self.assertEqual(win._decision_pipeline.phase, Phase.UNCERTAIN)
+                    else:
+                        self.assertFalse(win._decision_pipeline.uncertain)
+                        self.assertTrue(win._decision_pipeline.paused)
+                        self.assertEqual(win._decision_pipeline.phase, Phase.PAUSED)
+                    # The queued overlay refresh during pause must not adopt any old tip.
+                    win.overlay_manual_show = True
+                    win.update_overlay()
+                    self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                    self.assertIsNone(win.jev.visible)
+
+                    release.set()
+                    deadline = time.time() + 3.0
+                    while win.jev.results.empty() and time.time() < deadline:
+                        time.sleep(0.01)
+                    self.assertFalse(win.jev.results.empty())
+                    win.jev._drain(time.monotonic())
+                    self.assertIsNone(win.jev.pending)
+                    self.assertEqual(win.jev.used, 0)
+                    self.assertEqual(win.jev.sent, set())
+                    self.assertEqual(win.jev.next_call, 0)
+                    self.assertIsNone(win.jev.visible)
+                    factory.assert_not_called()
+                    win.overlay_manual_show = True
+                    win.update_overlay()
+                    self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+
+    def test_jev_gate_hit_distinct_from_actual_dispatch_and_budget(self):
+        with tempfile.TemporaryDirectory(prefix="tde-pipeline-gate-") as td:
+            log = Path(td) / "TFT.log"
+            log.write_bytes(_marker("Frontend", 5) + _marker("InGame", 10))
+            tracker = SessionTracker(log)
+            win = self._real_app(session=tracker, env={
+                "TDE_TW": "1", "TDE_JEV": "1", "TDE_JEV_VISION": "0",
+                "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct",
+            })
+            win.jev = jev.Advisor(jev.request)
+            win.jev.used = 24  # hard-cap exhausted: gate may hit but no dispatch occurs
+            factory = Mock()
+            self.enterContext(patch.object(jev.http.client, "HTTPSConnection", factory))
+            champions = list(self.catalog.entities["champions"])
+            scan = {
+                "stage": "4-2", "level": 8, "gold": 42,
+                "roster_ids": [champions[0]], "equipped_items": [],
+                "inventory_items": [], "traits": [], "recap_units": [],
+                "shop_units": [None] * 5, "elapsed_ms": 80.0,
+            }
+            win.overlay_manual_show = True
+            win.last_board_scan = scan
+            win.last_board_scan_time = time.monotonic()
+            win.jev.observe(scan, None)
+            win.update_overlay()
+            render = win._last_pipeline_render
+            self.assertTrue(render.jev_gate_hit)
+            self.assertTrue(render.jev_triggered)
+            self.assertFalse(render.jev_dispatched)
+            self.assertEqual(win.jev.used, 24)
+            self.assertEqual(win._decision_pipeline.jev_gate_hits, 1)
+            self.assertEqual(win._decision_pipeline.jev_dispatches, 0)
+            factory.assert_not_called()
+            self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
 
     def test_complete_data_tree_and_production_assets_unchanged(self):
         before = _snapshot_tree(DATA)

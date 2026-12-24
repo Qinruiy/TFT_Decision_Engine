@@ -59,6 +59,8 @@ _ASSET_LIMIT = 64
 _RECEIPT_LIMIT = 64
 JEV_STATE_REQUIRED = frozenset({'game', 'season', 'stage', 'goal'})
 JEV_MEMORY_MAX_ITEMS = 4
+_REQUEST_GUARD = threading.local()
+_LOCK_FACTORY = threading.Lock
 
 
 class JevProxyConfigError(ValueError):
@@ -67,6 +69,10 @@ class JevProxyConfigError(ValueError):
 
 class JevProxyConnectionError(OSError):
     """Raised when the configured HTTP proxy refuses or fails the tunnel."""
+
+
+class JevRequestCancelled(Exception):
+    """Raised when a dispatched request became stale/paused before connecting."""
 
 
 def _proxy_setting():
@@ -782,6 +788,13 @@ def prepare_outbound_body(body, *, vision_authorized=False):
 
 
 def request(body):
+    guard = getattr(_REQUEST_GUARD, 'guard', None)
+
+    def _ensure_active():
+        if guard is not None and not guard():
+            raise JevRequestCancelled('Jev request cancelled before connection')
+
+    _ensure_active()
     vision = os.getenv('TDE_JEV_VISION') == '1'
     if type(body) is dict and 'assets' in body and '_asset_token' not in body:
         # Canonical payload previously validated by prepare_outbound_body: consume its
@@ -794,9 +807,13 @@ def request(body):
                'Content-Type': 'application/json'}
     if canonical.get('assets'):
         headers['TypeSafe-Danger-Zone-Images'] = 'true'
+    # Re-check current match/task/paused guards immediately before any socket factory runs.
+    _ensure_active()
     conn = _connection()
-    uses_proxy = bool(getattr(conn, '_jev_uses_proxy', False))
     try:
+        # Re-check again after adapter construction and before tunnel/TLS/request I/O.
+        _ensure_active()
+        uses_proxy = bool(getattr(conn, '_jev_uses_proxy', False))
         if uses_proxy:
             _establish_tunnel(conn)
             _wrap_target_tls(conn)
@@ -1468,6 +1485,11 @@ class Advisor:
         self.blocked = False
         self.results = queue.SimpleQueue()
         self.pending = None
+        self.suspended = False
+        self._suspended_reason = None
+        self._generation = 0
+        self._state_lock = _LOCK_FACTORY()
+        self._reservations = {}
         self.reset()
 
     @classmethod
@@ -1478,12 +1500,20 @@ class Advisor:
 
     def invalidate(self):
         """Invalidate in-flight/visible answers without clearing the same-match request budget."""
-        self.match = object()
+        with self._state_lock:
+            self._generation += 1
+            self.match = object()
         self.current = self.visible = None
         self.last_scan = None
 
     def reset(self):
         """Start a genuinely new match epoch and its fresh 24-request budget."""
+        with self._state_lock:
+            self._generation += 1
+            self._reservations.clear()
+            self.pending = None
+            self.suspended = False
+            self._suspended_reason = None
         self.match = object()
         self.used = 0
         self.sent = set()
@@ -1496,6 +1526,99 @@ class Advisor:
         self.live = self.review = self.last_crop_key = None
         self.backoff = 0
 
+    def suspend(self, reason='paused'):
+        """Invalidate pending/visible work when the session pauses or becomes uncertain.
+
+        Unstarted dispatches release their budget reservation immediately; already
+        dispatched threads re-check this state before creating any connection.
+        """
+        with self._state_lock:
+            if self.suspended and self._suspended_reason == reason:
+                return False
+            self.suspended = True
+            self._suspended_reason = reason
+            self._generation += 1
+            self.match = object()
+            for key, res in list(self._reservations.items()):
+                if res.get('state') == 'reserved':
+                    self._reservations.pop(key, None)
+                    self._refund_locked(res)
+            self.pending = None
+        self.current = self.visible = None
+        self.last_scan = None
+        return True
+
+    def resume(self):
+        """Clear the pause gate after the session is active again (budget unchanged)."""
+        with self._state_lock:
+            if not self.suspended:
+                return False
+            self.suspended = False
+            self._suspended_reason = None
+        return True
+
+    def _refund_locked(self, res):
+        if res.get('refunded'):
+            return
+        res['refunded'] = True
+        if res.get('mode') == 'augments':
+            stage = res.get('stage')
+            prev = res.get('prev_augment_count', 0)
+            if prev:
+                self.augment_calls[stage] = prev
+            else:
+                self.augment_calls.pop(stage, None)
+        else:
+            self.last_event = res.get('prev_last_event')
+            self.next_call = res.get('prev_next_call', self.next_call)
+        self.backoff = res.get('prev_backoff', self.backoff)
+        dedupe_key = res.get('dedupe_key')
+        self.sent.discard(dedupe_key)
+        if self.used > 0:
+            self.used -= 1
+
+    def _cancel_reservation(self, token):
+        with self._state_lock:
+            res = self._reservations.pop(id(token), None)
+            if res is not None:
+                self._refund_locked(res)
+            if self.pending is token:
+                self.pending = None
+
+    def _clear_reservation(self, token):
+        with self._state_lock:
+            self._reservations.pop(id(token), None)
+
+    def _token_can_send_locked(self, token):
+        if self.suspended:
+            return False
+        if token[0] is not self.match:
+            return False
+        res = self._reservations.get(id(token))
+        if res is not None:
+            if res.get('refunded'):
+                return False
+            if res.get('generation') != self._generation:
+                return False
+        return True
+
+    def _token_can_send(self, token):
+        with self._state_lock:
+            return self._token_can_send_locked(token)
+
+    def _begin_request(self, token):
+        with self._state_lock:
+            if not self._token_can_send_locked(token):
+                return None
+            res = self._reservations.get(id(token))
+            if res is not None:
+                res['state'] = 'sending'
+
+        def guard():
+            return self._token_can_send(token)
+
+        return guard
+
     def observe(self, scan, crop):
         self.live = scan
         key = crop[0] if crop and self.vision else None
@@ -1504,12 +1627,26 @@ class Advisor:
 
     def _run(self, token, body, labels):
         details = {}
+        text, tokens, status = '', 0, 'cancelled'
+        guard = None
         try:
-            response = self.send(body)
-            text = render(response, labels, details)
-            usage = response.get('usage') or {}
-            status = 'ok' if text else 'abstain'
-            tokens = int(usage.get('input_tokens', 0)) + int(usage.get('output_tokens', 0))
+            guard = self._begin_request(token)
+            if guard is None:
+                self._cancel_reservation(token)
+            else:
+                previous = getattr(_REQUEST_GUARD, 'guard', None)
+                _REQUEST_GUARD.guard = guard
+                try:
+                    response = self.send(body)
+                    text = render(response, labels, details)
+                    usage = response.get('usage') or {}
+                    status = 'ok' if text else 'abstain'
+                    tokens = int(usage.get('input_tokens', 0)) + int(usage.get('output_tokens', 0))
+                finally:
+                    _REQUEST_GUARD.guard = previous
+        except JevRequestCancelled:
+            text, tokens, status = '', 0, 'cancelled'
+            self._cancel_reservation(token)
         except ConnectionError as exc:
             code = exc.args[0] if exc.args else None
             status = f'http_{code}' if type(code) is int else 'network'
@@ -1520,12 +1657,16 @@ class Advisor:
             text, tokens, status = '', 0, 'proxy_error'
         except Exception as exc:
             text, tokens, status = '', 0, type(exc).__name__
+        finally:
+            if status != 'cancelled':
+                self._clear_reservation(token)
         self.results.put((token, text, status, tokens, details))
 
     def _drain(self, now):
         while not self.results.empty():
             token, text, status, tokens, details = self.results.get_nowait()
-            self.pending = None
+            if self.pending is token:
+                self.pending = None
             match, key, started = token
             if status in ('http_401', 'http_403', 'http_451'):
                 self.blocked = True
@@ -1546,7 +1687,7 @@ class Advisor:
                          elapsed_ms=round((now - started) * 1000))
             if stale:
                 continue
-            if status not in ('ok', 'abstain', 'proxy_config'):
+            if status not in ('ok', 'abstain', 'proxy_config', 'cancelled'):
                 self.backoff = now + 45
             if text and fresh:
                 self.visible = (key, text, now + (10 if key[0] == 'augments' else 25))
@@ -1634,15 +1775,29 @@ class Advisor:
                 scan.get('level'), crafts, tuple(scan.get('roster_ids') or ()))
 
     def _dispatch(self, token, body, labels, mode, stage, event, now, dedupe_key=None):
-        self.pending = token
-        self.used += 1
-        self.sent.add(token[1] if dedupe_key is None else dedupe_key)
-        self.backoff = now + 2
-        if mode == 'augments':
-            self.augment_calls[stage] = self.augment_calls.get(stage, 0) + 1
-        else:
-            self.last_event = event
-            self.next_call = now + 40
+        with self._state_lock:
+            self._reservations[id(token)] = {
+                'token': token,
+                'generation': self._generation,
+                'mode': mode,
+                'stage': stage,
+                'dedupe_key': token[1] if dedupe_key is None else dedupe_key,
+                'prev_last_event': self.last_event,
+                'prev_next_call': self.next_call,
+                'prev_backoff': self.backoff,
+                'prev_augment_count': self.augment_calls.get(stage, 0),
+                'state': 'reserved',
+                'refunded': False,
+            }
+            self.pending = token
+            self.used += 1
+            self.sent.add(token[1] if dedupe_key is None else dedupe_key)
+            self.backoff = now + 2
+            if mode == 'augments':
+                self.augment_calls[stage] = self.augment_calls.get(stage, 0) + 1
+            else:
+                self.last_event = event
+                self.next_call = now + 40
         threading.Thread(target=self._run, args=(token, body, labels), daemon=True, name='jev.advice').start()
 
     def advise(self, scan, payload, cat, owned, goal, target, *, now=None, match_memory=None):

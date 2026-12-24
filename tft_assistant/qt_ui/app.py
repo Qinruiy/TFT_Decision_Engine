@@ -40,7 +40,7 @@ from ..decision_pipeline import (
     jev_runtime_enabled as _pipeline_jev_runtime_enabled,
     parse_stage_tuple as _parse_stage_tuple,
     summarize_capture_protection_failures as _pipeline_summarize_capture_protection_failures,
-    sync_jev_match_memory,
+    sync_jev_match_memory, validate_shop_scan_result,
 )
 from ..hotkeys import CaptureHotkey, load_hotkey_config
 from ..lookup import compare_augments, find_comp
@@ -92,6 +92,20 @@ def _pipeline_for(app):
     if isinstance(data, dict):
         data["_decision_pipeline"] = pipe
     return pipe
+
+
+def _apply_jev_session_gate(jev, *, paused, uncertain):
+    """Suspend/resume pending Jev work when the session enters paused/uncertain."""
+    if jev is None:
+        return
+    if paused or uncertain:
+        suspend = getattr(jev, "suspend", None)
+        if callable(suspend):
+            suspend("uncertain" if uncertain else "paused")
+    else:
+        resume = getattr(jev, "resume", None)
+        if callable(resume):
+            resume()
 
 
 class QtApp(QMainWindow):
@@ -230,7 +244,7 @@ class QtApp(QMainWindow):
         self.collab_shop_highlight = False
 
         try:
-            strategy_config = json.loads((DATA / "config/strategy.json").read_text(encoding="utf-8"))
+            strategy_config = json.loads(self._strategy_config_path().read_text(encoding="utf-8"))
             saved_goal = strategy_config.get("goal", "placement")
             self.saved_target = strategy_config.get("target")
             self.state.comp_goal = saved_goal if saved_goal in ("placement", "win", "top4") else "placement"
@@ -563,7 +577,9 @@ class QtApp(QMainWindow):
         self.item_icons = None
         self.board_scanner = None
         if self.state.season != catalog.season or self.state.patch != catalog.patch:
+            saved_goal = self.state.comp_goal if self.state.comp_goal in ("placement", "win", "top4") else "placement"
             self.state = GameState(season=catalog.season, patch=catalog.patch)
+            self.state.comp_goal = saved_goal
         if self.state.target_comp and not find_comp(catalog, self.state.target_comp):
             self.state.target_comp = None
         # Do not auto-relock a previous match's saved target on fresh startup; keep every new session unlocked.
@@ -635,11 +651,11 @@ class QtApp(QMainWindow):
         self.quick_lookup.set_update_status(text)
         self.quick_lookup_overlay.panel.set_update_status(text)
 
+    def _strategy_config_path(self) -> Path:
+        return DATA / "config/strategy.json"
+
     def save_strategy(self):
-        # Never let headless offscreen unit tests write runtime config into production data/.
-        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-            return
-        atomic_json(DATA / "config/strategy.json", {"goal": self.state.comp_goal, "target": self.saved_target})
+        atomic_json(self._strategy_config_path(), {"goal": self.state.comp_goal, "target": self.saved_target})
 
     def set_comp_goal(self, goal):
         """Switch and persist comp recommendation sorting preference (win / top4 / placement)."""
@@ -2446,6 +2462,7 @@ class QtApp(QMainWindow):
             match_active=bool(session and getattr(session, "match", None)),
             phase=None,
         )
+        _apply_jev_session_gate(getattr(self, "jev", None), paused=paused, uncertain=uncertain)
         index = self.window_picker.currentIndex()
         win_obj = self.windows[index] if 0 <= index < len(self.windows) else None
         active = bool(win_obj and capture.is_foreground(win_obj) and not paused)
@@ -2459,7 +2476,8 @@ class QtApp(QMainWindow):
         )
         should_show = bool((active or self.overlay_manual_show) and self.overlay_enabled and not hiding_for_capture)
         payload = self._build_board_overlay_payload()
-        jev_triggered = False
+        jev_gate_hit = False
+        jev_dispatched = False
         if payload:
             last_scan = getattr(self, "last_board_scan", None)
             jev = getattr(self, "jev", None)
@@ -2478,15 +2496,20 @@ class QtApp(QMainWindow):
                 scan_age=scan_age,
             )
             if jev_decision.allowed:
-                jev_triggered = True
+                jev_gate_hit = True
                 cat = self.ranking_catalog or self.catalog
                 try:
                     target = find_comp(cat, self.state.target_comp) if self.state.target_comp else None
                     self._sync_jev_memory(cat, last_scan)
                     memory = getattr(self, 'match_memory', None)
+                    used_before = getattr(jev, 'used', None)
                     tip = jev.advise(last_scan, payload, cat, self.owned_augments,
                                      self.quick_lookup.goal(), target,
                                      match_memory=memory)
+                    used_after = getattr(jev, 'used', None)
+                    if (type(used_before) is int and type(used_after) is int
+                            and used_after > used_before):
+                        jev_dispatched = True
                     if tip and isinstance(memory, MatchMemory):
                         visible = getattr(jev, 'visible', None)
                         if (isinstance(visible, tuple) and len(visible) >= 2
@@ -2535,7 +2558,8 @@ class QtApp(QMainWindow):
         warning = getattr(self, "_capture_protection_warning", "")
         render_result = pipeline.render(
             rendered=bool(payload), should_show=should_show,
-            jev_triggered=jev_triggered, warning=warning,
+            jev_triggered=jev_gate_hit, jev_gate_hit=jev_gate_hit,
+            jev_dispatched=jev_dispatched, warning=warning,
             payload_present=bool(payload),
         )
         try:
@@ -3155,17 +3179,20 @@ class QtApp(QMainWindow):
         try:
             while True:
                 item_tuple = self.shop_scan_results.get_nowait()
-                if len(item_tuple) >= 7:
-                    shop_units, shop_raw, fp_or_layout, elapsed, generation, error, shop_upgrade_ready = item_tuple[:7]
-                else:
-                    shop_units, shop_raw, fp_or_layout, elapsed, generation, error = item_tuple[:6]
-                    shop_upgrade_ready = None
-                fp = fp_or_layout if isinstance(fp_or_layout, np.ndarray) else None
                 self.shop_scan_busy = False
-                if generation != self.capture_generation or self.closed or error or shop_units is None:
+                payload = validate_shop_scan_result(item_tuple)
+                if payload is None:
+                    # Malformed queue entry: drop without touching fingerprint, board or retry budget.
                     continue
+                if (payload.generation != self.capture_generation or self.closed
+                        or payload.error or payload.shop_units is None):
+                    continue
+                shop_units = list(payload.shop_units)
+                shop_raw = list(payload.shop_raw)
+                shop_upgrade_ready = payload.shop_upgrade_ready
+                fp = payload.fingerprint
                 self._last_shop_fingerprint = fp
-                self.detected_layout = "pvp"
+                self.detected_layout = payload.layout
                 real_shop_count = sum(1 for u in shop_units if u)
                 prev_real_count = 0
                 # Retry a transient blank once, even with an unchanged fingerprint (pipeline-verified).
@@ -3252,7 +3279,7 @@ class QtApp(QMainWindow):
                     cat = self.ranking_catalog or self.catalog
                     debug.record(
                         "shop.quick_scan",
-                        elapsed_ms=elapsed,
+                        elapsed_ms=payload.elapsed,
                         layout=self.detected_layout,
                         shop=[cat.name(u) if (u and cat) else None for u in shop_units],
                         raw=shop_raw,
@@ -3276,13 +3303,18 @@ class QtApp(QMainWindow):
             return
         jev = getattr(self, 'jev', None)
         if jev is not None:
-            invalidate = getattr(jev, 'invalidate', None)
             if decision.reset_budget:
                 reset = getattr(jev, 'reset', None)
                 if callable(reset):
                     reset()
-            elif decision.invalidate_jev and callable(invalidate):
-                invalidate()
+            if decision.paused or decision.uncertain:
+                _apply_jev_session_gate(
+                    jev, paused=decision.paused, uncertain=decision.uncertain)
+            else:
+                _apply_jev_session_gate(jev, paused=False, uncertain=False)
+                invalidate = getattr(jev, 'invalidate', None)
+                if not decision.reset_budget and decision.invalidate_jev and callable(invalidate):
+                    invalidate()
         memory = getattr(self, 'match_memory', None)
         if isinstance(memory, MatchMemory):
             if decision.begin_memory:
