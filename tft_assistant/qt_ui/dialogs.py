@@ -2017,7 +2017,12 @@ class QtUpdateDialog(QDialog):
         notes = str(info.get("notes") or "").strip() or "包含最新功能优化与问题修复。"
         self.notes_label.setText(notes)
 
-        has_dl = bool(build_download_candidates(plan["info"]) or build_download_candidates(info))
+        has_dl = False
+        try:
+            has_dl = bool(build_download_candidates(plan["info"]) or build_download_candidates(info))
+        except UpdateError as exc:
+            plan_error = plan_error or str(exc)
+            has_dl = False
         if not is_newer:
             self.install_btn.setEnabled(False)
             self.status_label.setStyleSheet(f"color: {SUCCESS_HEX}; font-size: 11.5px;")

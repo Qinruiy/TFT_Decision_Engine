@@ -63,8 +63,8 @@ def offline_assets_root() -> Path:
 
 def _guard_not_production(root: Path) -> Path:
     resolved = Path(root).resolve()
-    if resolved == _PRODUCTION_ASSETS_ROOT:
-        raise ValueError("offline fixtures must never be written into production data/assets")
+    if resolved == _PRODUCTION_ASSETS_ROOT or resolved.is_relative_to(_PRODUCTION_ASSETS_ROOT):
+        raise ValueError("offline fixtures must never be written into production data/assets or its subdirectories")
     return resolved
 
 

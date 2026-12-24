@@ -1,6 +1,7 @@
 """Unit tests for tft_assistant.updater and QtUpdateDialog."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -77,8 +78,6 @@ class UpdaterTests(unittest.TestCase):
             "download_urls": [
                 "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.2.0/TDE_Win64_Portable.zip",
                 "https://cdn.jsdelivr.net/gh/Nekodake/TFT_Decision_Engine/TDE_Win64_Portable.zip",
-                "http://insecure.example.com/TDE_Win64_Portable.zip",
-                "https://evil.example.com/TDE_Win64_Portable.zip",
             ]
         }
         cands = build_download_candidates(info)
@@ -90,10 +89,19 @@ class UpdaterTests(unittest.TestCase):
         )
         self.assertTrue(any("gh-proxy.com" in u for u in urls[2:]))
         self.assertTrue(all(u.startswith("https://") for u in urls))
-        self.assertNotIn("http://insecure.example.com/TDE_Win64_Portable.zip", urls)
-        self.assertNotIn("https://evil.example.com/TDE_Win64_Portable.zip", urls)
         self.assertEqual(len(urls), len(set(urls)))
         self.assertTrue(all(u.startswith("https://") and u.split("/")[2] in TRUSTED_HOSTS for u in urls))
+        # A mixed list containing any untrusted URL must abort instead of silently filtering.
+        for bad in (
+            "http://insecure.example.com/TDE_Win64_Portable.zip",
+            "https://evil.example.com/TDE_Win64_Portable.zip",
+        ):
+            mixed = {"download_urls": [
+                "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.2.0/TDE_Win64_Portable.zip",
+                bad,
+            ]}
+            with self.subTest(bad=bad), self.assertRaises(UntrustedSourceError):
+                build_download_candidates(mixed)
 
     def test_fetch_latest_release_falls_back_to_manifest_when_github_fails(self):
         manifest_payload = {
@@ -120,6 +128,11 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(info["pan_url"], "https://pan.example.com/s/tde")
         self.assertEqual(info["sha256"], "a" * 64)
         self.assertTrue(info["is_newer"])
+
+    def test_manifest_fetch_does_not_swallow_untrusted_redirect(self):
+        with patch("tft_assistant.updater._open_url", side_effect=UntrustedSourceError("拒绝不受信任的重定向")):
+            with self.assertRaises(UntrustedSourceError):
+                fetch_latest_release_info(current_version="1.2.0")
 
     def test_validate_portable_zip_rejects_zip_slip_and_bad_layout(self):
         with tempfile.TemporaryDirectory() as td:
@@ -206,10 +219,14 @@ class UpdaterTests(unittest.TestCase):
     def test_download_rejects_non_https_and_untrusted_candidates(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            self.assertEqual(build_download_candidates({"download_urls": ["http://cdn.jsdelivr.net/gh/test/a.zip"]}), [])
-            self.assertEqual(build_download_candidates({"download_urls": ["https://evil.example.test/a.zip"]}), [])
-            self.assertEqual(build_download_candidates({"download_urls": ["https://cdn.jsdelivr.net:8443/gh/test/a.zip"]}), [])
-            self.assertEqual(build_download_candidates({"download_urls": ["https://user@cdn.jsdelivr.net/gh/test/a.zip"]}), [])
+            for bad in (
+                "http://cdn.jsdelivr.net/gh/test/a.zip",
+                "https://evil.example.test/a.zip",
+                "https://cdn.jsdelivr.net:8443/gh/test/a.zip",
+                "https://user@cdn.jsdelivr.net/gh/test/a.zip",
+            ):
+                with self.subTest(bad=bad), self.assertRaises(UntrustedSourceError):
+                    build_download_candidates({"download_urls": [bad]})
             urlopen = Mock()
             info = {
                 "sha256": "a" * 64,
@@ -221,6 +238,21 @@ class UpdaterTests(unittest.TestCase):
                     download_release_zip(info, root / "out.zip", min_bytes=1)
             urlopen.assert_not_called()
             self.assertFalse((root / "out.zip").exists())
+
+            # Mixed trusted + untrusted list aborts before any network/download work.
+            mixed = {
+                "sha256": "a" * 64,
+                "size": 100,
+                "download_urls": [
+                    "https://cdn.jsdelivr.net/gh/test/ok.zip",
+                    "http://cdn.jsdelivr.net/gh/test/bad.zip",
+                ],
+            }
+            with _patch_open("updater", urlopen):
+                with self.assertRaises(UntrustedSourceError):
+                    download_release_zip(mixed, root / "mixed.zip", min_bytes=1)
+            urlopen.assert_not_called()
+            self.assertFalse((root / "mixed.zip").exists())
 
     def test_untrusted_redirect_hops_are_rejected(self):
         import urllib.request
@@ -244,6 +276,97 @@ class UpdaterTests(unittest.TestCase):
             updater._open_url("https://evil.example.com/TDE.zip", timeout=1)
         with self.assertRaises(UntrustedSourceError):
             updater._open_url("http://github.com/TDE.zip", timeout=1)
+
+    def test_default_race_probe_integrity_error_aborts_without_switch(self):
+        from tft_assistant import updater as updater_module
+        # Direct probe rejects untrusted URLs by raising, not returning False.
+        with self.assertRaises(UntrustedSourceError):
+            updater_module._probe_download_candidate("坏源", "https://evil.example.test/a.zip")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls = []
+
+            def fake_open(req, timeout=None):
+                url = _url(req)
+                calls.append(url)
+                raise UntrustedSourceError("拒绝不受信任的重定向目标：https://evil.example/x")
+
+            info = {
+                "sha256": "a" * 64,
+                "size": 1024,
+                "download_urls": [
+                    "https://cdn.jsdelivr.net/gh/test/one.zip",
+                    "https://cdn.jsdelivr.net/gh/test/two.zip",
+                ],
+            }
+            with _patch_open("updater", fake_open):
+                with self.assertRaises(UntrustedSourceError):
+                    # Default race=True path races the probes first.
+                    download_release_zip(info, root / "out.zip", min_bytes=1)
+            self.assertTrue(calls)
+            self.assertTrue(all(url.startswith("https://cdn.jsdelivr.net/") for url in calls))
+            self.assertFalse((root / "out.zip").exists())
+            self.assertFalse((root / "out.zip.part").exists())
+
+    def test_too_small_complete_response_is_integrity_and_aborts_without_switch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tiny = b"PK" + b"x" * 10
+            calls = []
+
+            def fake_open(req, timeout=None):
+                calls.append(_url(req))
+                return _FakeResponse(tiny)
+
+            info = {
+                "sha256": hashlib.sha256(tiny).hexdigest(),
+                "size": len(tiny),
+                "download_urls": [
+                    "https://cdn.jsdelivr.net/gh/test/first.zip",
+                    "https://cdn.jsdelivr.net/gh/test/second.zip",
+                ],
+            }
+            with _patch_open("updater", fake_open):
+                with self.assertRaises(UpdateIntegrityError):
+                    download_release_zip(info, root / "out.zip", min_bytes=1024, race=False)
+            self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/test/first.zip"])
+            self.assertFalse((root / "out.zip").exists())
+            self.assertFalse((root / "out.zip.part").exists())
+
+    def test_zip_unsupported_or_encrypted_entries_are_integrity_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "good.zip"
+            _make_portable_zip(pkg)
+            from unittest.mock import patch as _patch
+            for error in (RuntimeError("File TDE/TDE.exe is encrypted, password required"),
+                          NotImplementedError("compression type 99")):
+                with self.subTest(error=type(error).__name__), \
+                     _patch.object(zipfile.ZipFile, "testzip", side_effect=error):
+                    with self.assertRaises(UpdateIntegrityError):
+                        validate_portable_zip(pkg)
+                    with self.assertRaises(UpdateIntegrityError):
+                        validate_patch_zip(pkg)
+            calls = []
+
+            def fake_open(req, timeout=None):
+                calls.append(_url(req))
+                return _FakeResponse(pkg.read_bytes())
+
+            info = {
+                "sha256": compute_file_sha256(pkg),
+                "size": pkg.stat().st_size,
+                "download_urls": [
+                    "https://cdn.jsdelivr.net/gh/test/first.zip",
+                    "https://cdn.jsdelivr.net/gh/test/second.zip",
+                ],
+            }
+            with _patch_open("updater", fake_open), \
+                 _patch.object(zipfile.ZipFile, "testzip", side_effect=RuntimeError("encrypted")):
+                with self.assertRaises(UpdateIntegrityError):
+                    download_release_zip(info, root / "out.zip", min_bytes=1, race=False)
+            self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/test/first.zip"])
+            self.assertFalse((root / "out.zip").exists())
 
     def test_download_digest_mismatch_aborts_and_stage_checks_expected_digest(self):
         with tempfile.TemporaryDirectory() as td:
@@ -559,6 +682,53 @@ class UpdaterTests(unittest.TestCase):
                     dlg.close()
                     dlg.deleteLater()
                     app.processEvents()
+
+    def test_update_dialog_default_race_security_error_no_fallback_ready_or_launch(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PySide6.QtWidgets import QApplication
+        from tft_assistant.qt_ui.dialogs import QtUpdateDialog
+
+        app = QApplication.instance() or QApplication([])
+        info = {
+            "tag": "v1.3.0", "version": "1.3.0", "is_newer": True,
+            "size": 1024, "sha256": "a" * 64,
+            "download_urls": ["https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.3.0/TDE_Win64_Portable.zip"],
+        }
+        plan = {
+            "kind": "patch", "patch_mode": True, "min_bytes": 1, "size": 1,
+            "info": {"tag": "v1.3.0", "version": "1.3.0", "size": 1, "sha256": "b" * 64,
+                     "download_urls": [
+                         "https://cdn.jsdelivr.net/gh/test/patch1.zip",
+                         "https://cdn.jsdelivr.net/gh/test/patch2.zip",
+                     ]},
+        }
+        applied = Mock()
+        dlg = QtUpdateDialog(release_info=info, on_apply_and_quit=applied)
+        dlg._poll_timer.stop()
+        try:
+            stage = Mock()
+            launch = Mock()
+            with patch("tft_assistant.updater.current_install_dir", return_value=Path(tempfile.gettempdir())), \
+                 patch("tft_assistant.updater.select_download_plan", return_value=plan), \
+                 patch("tft_assistant.updater._open_url", side_effect=UntrustedSourceError("拒绝不受信任的重定向")), \
+                 patch("tft_assistant.updater.stage_and_build_updater_script", stage), \
+                 patch("tft_assistant.updater.launch_updater_script", launch):
+                dlg._start_download()
+                dlg._worker_thread.join(timeout=10)
+                events = list(dlg._queue.queue)
+                kinds = [ev[0] for ev in events]
+                self.assertEqual(kinds.count("ready"), 0, kinds)
+                self.assertIn("error", kinds)
+                dlg._drain_events()
+                self.assertNotIn("正在关闭旧版", dlg.status_label.text())
+                self.assertIn("自动更新失败", dlg.status_label.text())
+                stage.assert_not_called()
+                applied.assert_not_called()
+                launch.assert_not_called()
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            app.processEvents()
 
     def test_concurrent_node_racing_and_low_speed_failover(self):
         with tempfile.TemporaryDirectory() as td:

@@ -43,10 +43,21 @@ def _proxy_config(monkeypatch, tmp_path, env_proxy, file_text):
 def _request_direction(monkeypatch):
     from unittest.mock import Mock
     monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
-    factory = Mock()
+    conn = Mock()
+    conn.source_address = None
+    conn.timeout = 4
     response = Mock(status=200)
     response.read.return_value = b'{}'
-    factory.return_value.getresponse.return_value = response
+    conn.getresponse.return_value = response
+    factory = Mock(return_value=conn)
+
+    def make_conn(*args, **kwargs):
+        if len(args) >= 2:
+            conn.host, conn.port = args[0], args[1]
+            conn.timeout = kwargs.get('timeout', conn.timeout)
+        return conn
+
+    factory.side_effect = make_conn
     monkeypatch.setattr(jev.http.client, 'HTTPSConnection', factory)
     return factory
 
@@ -62,7 +73,9 @@ def _assert_direct(factory, conn):
 def _assert_proxy(factory, conn, host, port):
     factory.assert_called_once_with(host, port, timeout=4)
     conn.set_tunnel.assert_called_once_with('api.typesafe.ai', 443)
-    conn.connect.assert_called_once()
+    conn._create_connection.assert_called_once_with((host, port), 4, None)
+    conn._tunnel.assert_called_once()
+    conn._context.wrap_socket.assert_called_once()
     conn.request.assert_called_once()
     assert conn._jev_uses_proxy is True
 
@@ -98,6 +111,11 @@ def test_request_explicit_direct_from_env_or_file(monkeypatch, tmp_path):
     ('http://[::1', None),                                   # malformed IPv6 brackets
     ('http://localhost:7890/extra', None),                   # path not allowed
     ('https://localhost:7890', None),                        # only http CONNECT proxy
+    ('http://localhost:', None),                             # explicit empty port
+    ('http://proxy:\r:7890', None),                          # internal CR control char
+    ('http://pro\nxy:7890', None),                           # internal LF control char
+    (None, 'http://proxy:\x00:7890'),                        # NUL control char in file
+    (None, 'http://localhost:\n'),                           # empty port in file
 ])
 def test_missing_empty_or_invalid_proxy_fails_closed(monkeypatch, tmp_path, env_proxy, file_text):
     _proxy_config(monkeypatch, tmp_path, env_proxy, file_text)
@@ -122,12 +140,14 @@ def test_failed_proxy_never_retries_direct(monkeypatch, tmp_path):
     _proxy_config(monkeypatch, tmp_path, 'http://localhost:7890', None)
     factory = _request_direction(monkeypatch)
     conn = factory.return_value
-    conn.connect.side_effect = OSError('Tunnel connection failed: 403 Forbidden')
+    conn._tunnel.side_effect = OSError('Tunnel connection failed: 403 Forbidden')
     with pytest.raises(jev.JevProxyConnectionError) as exc_info:
         jev.request({})
     assert isinstance(exc_info.value, OSError)
     factory.assert_called_once_with('localhost', 7890, timeout=4)
     conn.set_tunnel.assert_called_once_with('api.typesafe.ai', 443)
+    conn._create_connection.assert_called_once_with(('localhost', 7890), 4, None)
+    conn._context.wrap_socket.assert_not_called()
     conn.request.assert_not_called()
     conn.close.assert_called_once()
 
@@ -140,8 +160,24 @@ def test_post_tunnel_timeout_is_network_not_proxy_error(monkeypatch, tmp_path):
     with pytest.raises(TimeoutError) as exc_info:
         jev.request({})
     assert not isinstance(exc_info.value, jev.JevProxyConnectionError)
-    conn.connect.assert_called_once()
+    conn._tunnel.assert_called_once()
+    conn._context.wrap_socket.assert_called_once()
     conn.request.assert_called_once()
+    conn.close.assert_called_once()
+
+
+def test_target_tls_handshake_timeout_is_network_not_proxy_error(monkeypatch, tmp_path):
+    _proxy_config(monkeypatch, tmp_path, 'http://localhost:7890', None)
+    factory = _request_direction(monkeypatch)
+    conn = factory.return_value
+    conn._context.wrap_socket.side_effect = TimeoutError('target TLS handshake timed out')
+    with pytest.raises(TimeoutError) as exc_info:
+        jev.request({})
+    assert not isinstance(exc_info.value, jev.JevProxyConnectionError)
+    conn._create_connection.assert_called_once()
+    conn._tunnel.assert_called_once()
+    conn._context.wrap_socket.assert_called_once()
+    conn.request.assert_not_called()
     conn.close.assert_called_once()
 
 
@@ -169,6 +205,8 @@ def test_proxy_rejection_is_distinct_from_server_rejection(monkeypatch):
     (None, '\n', None),
     ('http://localhost:99999', None, None),
     ('http://[::1', None, None),
+    ('http://proxy:', None, None),
+    ('http://pro\nxy:7890', None, None),
     (None, None, b'\xff\xfe\x80invalid-utf8'),
 ])
 def test_proxy_config_error_stops_session_and_alerts(catalog, monkeypatch, tmp_path, env_proxy, file_text, raw_bytes):
@@ -246,7 +284,7 @@ def test_proxy_refusal_backs_off_without_permanent_block(catalog, monkeypatch, t
     monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
     factory = Mock()
     conn = factory.return_value
-    conn.connect.side_effect = OSError('CONNECT refused')
+    conn._tunnel.side_effect = OSError('CONNECT refused')
     response = Mock(status=200)
     response.read.return_value = b'{}'
     conn.getresponse.return_value = response
@@ -260,7 +298,7 @@ def test_proxy_refusal_backs_off_without_permanent_block(catalog, monkeypatch, t
     assert ai.used == 1
     factory.assert_called_once()
     # After the 45s backoff, another request is allowed and the proxy is retried.
-    conn.connect.side_effect = None
+    conn._tunnel.side_effect = None
     assert not turn(ai, catalog, 50, '5-1')
     assert ai.used == 2
     assert factory.call_count == 2

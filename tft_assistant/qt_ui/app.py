@@ -220,6 +220,7 @@ class QtApp(QMainWindow):
         self.last_direction_result = None
         self.last_direction_sig = None
         self._capture_protection_warning = ""
+        self._capture_protection_failures = {}
         self.scan_stabilizer = BoardScanStabilizer(
             remember_rageblade=session is not None, roster_ttl=150 if session else 0,
         )
@@ -790,6 +791,13 @@ class QtApp(QMainWindow):
         prefs["recording_mode"] = self.recording_mode
         self.overlay_prefs = save_overlay_prefs(prefs)
 
+    def _capture_failures(self):
+        failures = getattr(self, "_capture_protection_failures", None)
+        if not isinstance(failures, dict):
+            failures = {}
+            setattr(self, "_capture_protection_failures", failures)
+        return failures
+
     def _hide_unprotected_overlay(self, widget):
         """Hide a floating window whose protection failed; return an error string when hiding fails."""
         try:
@@ -799,8 +807,15 @@ class QtApp(QMainWindow):
                 widget.hide_popup()
             elif hasattr(widget, "hide"):
                 widget.hide()
+            still_visible = False
+            if hasattr(widget, "isVisible"):
+                still_visible = bool(widget.isVisible())
             if hasattr(widget, "visible"):
-                widget.visible = bool(widget.isVisible())
+                widget.visible = still_visible
+            if still_visible:
+                debug.record("overlay.protection_hide_failed", error="StillVisible",
+                             message="window remained visible after hide")
+                return "窗口隐藏后仍可见（isVisible=True）"
         except Exception as exc:
             debug.record("overlay.protection_hide_failed", error=type(exc).__name__, message=str(exc))
             return f"{type(exc).__name__}: {exc}"
@@ -823,13 +838,19 @@ class QtApp(QMainWindow):
             targets.append(("商店高亮框", self.shop_highlight))
         failed = []
         hide_failed = []
+        failures = self._capture_failures()
         for label, widget in targets:
             if not apply_overlay_capture_visibility(widget, self.recording_mode):
                 failed.append(label)
                 if not self.recording_mode:
+                    failures[label] = widget
                     error = self._hide_unprotected_overlay(widget)
                     if error:
                         hide_failed.append(f"{label}（{error}）")
+            elif not self.recording_mode:
+                failures.pop(label, None)
+        if self.recording_mode:
+            failures.clear()
         self._persist_overlay_flags()
         warning = ""
         if self.recording_mode:
@@ -2408,13 +2429,31 @@ class QtApp(QMainWindow):
                     debug.record('jev.disabled', error=type(err).__name__)
                     self.jev = None
             self.overlay.update_structured(payload, should_show, catalog=self.ranking_catalog or self.catalog)
+            failures = self._capture_failures()
             if should_show and not self.overlay.visible:
+                failures["悬浮窗"] = self.overlay
                 warning = "警告：悬浮窗防截屏保护未生效，已隐藏未受保护的悬浮窗；请检查系统权限或代理设置。"
                 self._set_capture_protection_warning(warning)
                 self.set_status(warning)
                 debug.record("overlay.capture_protection_show_failed")
-            elif self.overlay.visible and getattr(self, "_capture_protection_warning", ""):
-                self._set_capture_protection_warning("")
+            elif self.overlay.visible:
+                # Only clear per-window failures that are genuinely protected again; main-window
+                # visibility must never clear an unresolved child-window failure warning.
+                remaining = {}
+                for label, widget in failures.items():
+                    if getattr(widget, "excluded_from_capture", False) is True:
+                        continue
+                    remaining[label] = widget
+                self._capture_protection_failures = remaining
+                if remaining:
+                    warnings = getattr(self, "_capture_protection_warning", "")
+                    if not warnings:
+                        source = "、".join(remaining)
+                        warning = f"警告：防截屏保护尚未恢复（{source}），请重启助手或检查系统权限。"
+                        self._set_capture_protection_warning(warning)
+                        self.set_status(warning)
+                elif getattr(self, "_capture_protection_warning", ""):
+                    self._set_capture_protection_warning("")
             if self.shop_highlight:
                 slots = list(payload.get("shop_highlight_slots") or []) if self.shop_highlight_enabled else []
                 if self.collab_shop_highlight and self.active_collab_units and self.last_board_scan:

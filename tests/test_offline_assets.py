@@ -1,11 +1,15 @@
 """Isolation tests: offline test fixtures must never touch production data/assets."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tft_assistant.data import DATA, DataStore, assets_directory
 
@@ -89,6 +93,37 @@ class OfflineAssetsIsolationTests(unittest.TestCase):
                 os.environ.pop("TDE_ASSETS_ROOT", None)
             else:
                 os.environ["TDE_ASSETS_ROOT"] = old_env
+
+    def test_production_assets_subdirectories_rejected_for_root_arg_env_and_cli(self):
+        from scripts import offline_assets
+
+        production_root = DATA / "assets"
+        before_assets = _snapshot_tree(production_root)
+        old_env = os.environ.get("TDE_ASSETS_ROOT")
+        try:
+            os.environ.pop("TDE_ASSETS_ROOT", None)
+            catalog = DataStore().load()
+            for sub in (production_root / "champions", production_root / "nested" / "deep"):
+                with self.subTest(sub=str(sub)):
+                    with self.assertRaises(ValueError):
+                        offline_assets.ensure_offline_assets(catalog, sub)
+                    with self.assertRaises(ValueError):
+                        offline_assets.ensure_test_assets(catalog, root=sub)
+                    with patch.object(sys, "argv", ["offline_assets.py", "--root", str(sub)]), \
+                         contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaises(ValueError):
+                            offline_assets.main()
+            os.environ["TDE_ASSETS_ROOT"] = str(production_root / "champions")
+            with self.assertRaises(ValueError):
+                offline_assets.ensure_test_assets(catalog)
+            with self.assertRaises(ValueError):
+                offline_assets.ensure_offline_assets(catalog)
+        finally:
+            if old_env is None:
+                os.environ.pop("TDE_ASSETS_ROOT", None)
+            else:
+                os.environ["TDE_ASSETS_ROOT"] = old_env
+        self.assertEqual(_snapshot_tree(production_root), before_assets)
 
 
 if __name__ == "__main__":

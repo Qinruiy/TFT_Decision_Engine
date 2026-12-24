@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -188,6 +189,8 @@ def _http_get_json(url: str, timeout: float = 4.0) -> dict | None:
             raw = resp.read().decode("utf-8", errors="ignore")
         data = json.loads(raw)
         return data if isinstance(data, dict) else None
+    except UpdateIntegrityError:
+        raise
     except Exception:
         return None
 
@@ -417,7 +420,7 @@ def build_download_candidates(info: dict) -> list[tuple[str, str]]:
 
     for u in raw_urls:
         if not _trusted_https_url(u):
-            continue
+            raise UntrustedSourceError(f"拒绝不受信任的下载来源：{u}")
         if u.startswith("https://github.com/"):
             _add(direct_gh, "GitHub 官方源", u)
             for plabel, prefix in GITHUB_PROXY_PREFIXES:
@@ -474,7 +477,7 @@ def _probe_download_candidate(
 ) -> tuple[bool, float, str, str]:
     """Probe a candidate URL with a tiny ranged GET (64 KB) to measure live throughput & reachability."""
     if not _trusted_https_url(url):
-        return False, 0.0, label, url
+        raise UntrustedSourceError(f"拒绝不受信任的测速来源：{url}")
     t0 = time.monotonic()
     try:
         req = urllib.request.Request(
@@ -496,6 +499,8 @@ def _probe_download_candidate(
                 return False, 0.0, label, url
             elapsed = max(0.02, time.monotonic() - t0)
             return True, len(data) / elapsed, label, url
+    except UpdateIntegrityError:
+        raise
     except Exception:
         return False, 0.0, label, url
 
@@ -520,6 +525,8 @@ def rank_download_candidates(
             idx, lbl, u = fut_map[fut]
             try:
                 ok, bps, _, _ = fut.result()
+            except UpdateIntegrityError:
+                raise
             except Exception:
                 ok, bps = False, 0.0
             if ok:
@@ -538,10 +545,15 @@ def _check_zip_common(zip_path: Path) -> set[str]:
             if bad is not None:
                 raise UpdateIntegrityError(f"压缩包校验损坏：{bad}")
             names = zf.namelist()
+    except UpdateIntegrityError:
+        raise
     except zipfile.BadZipFile as exc:
         raise UpdateIntegrityError("下载的文件不是有效的 ZIP 压缩包") from exc
     except OSError as exc:
         raise UpdateIntegrityError(f"无法读取压缩包：{exc}") from exc
+    except (RuntimeError, NotImplementedError, ValueError) as exc:
+        # Encrypted entries or unsupported compression methods are integrity/format failures.
+        raise UpdateIntegrityError(f"压缩包无法安全解压（不支持的压缩方式或已加密）：{exc}") from exc
 
     if not names:
         raise UpdateIntegrityError("更新包为空")
@@ -607,7 +619,7 @@ def download_release_zip(
     if not _SHA256_RE.fullmatch(raw_sha):
         raise UpdateIntegrityError("缺少或格式无效的 SHA-256 摘要，已中止下载")
     expected_sha = raw_sha
-    candidates = [c for c in build_download_candidates(info) if _trusted_https_url(c[1])]
+    candidates = build_download_candidates(info)
     if not candidates:
         raise UpdateIntegrityError("该版本未提供可信的 HTTPS 更新包地址")
 
@@ -670,7 +682,7 @@ def download_release_zip(
                             last_emit = now_t
 
             if downloaded < min_bytes:
-                raise UpdateNetworkError(f"下载体积过小（{downloaded} 字节），疑似无效响应")
+                raise UpdateIntegrityError(f"下载体积过小（{downloaded} 字节），疑似无效响应")
 
             actual_sha = hasher.hexdigest().lower()
             if actual_sha != expected_sha:
@@ -706,13 +718,20 @@ def download_release_zip(
                 except OSError:
                     pass
             raise
-        except Exception as exc:
+        except (UpdateNetworkError, OSError, TimeoutError, urllib.error.URLError, http.client.HTTPException) as exc:
             errors.append(f"{label}: {exc}")
             if part_path.exists():
                 try:
                     part_path.unlink()
                 except OSError:
                     pass
+        except Exception:
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+            raise
 
     detail = "；".join(errors[-2:]) if errors else "未知网络错误"
     raise UpdateNetworkError(f"所有下载源均失败（{detail}）")

@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import re
+import socket
 import threading
 import time
 
@@ -44,7 +45,12 @@ def _proxy_setting():
 
 def _proxy_endpoint(proxy):
     """Parse and validate the HTTP CONNECT proxy endpoint; every malformed value is a config error."""
+    if not proxy or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in proxy):
+        raise JevProxyConfigError('Invalid TypeSafe HTTP proxy: control characters are not allowed')
     raw = proxy if '://' in proxy else 'http://' + proxy
+    authority = raw.split('://', 1)[1].split('/', 1)[0].split('?', 1)[0].split('#', 1)[0]
+    if authority.endswith(':'):
+        raise JevProxyConfigError('Invalid TypeSafe HTTP proxy: empty port')
     try:
         url = urlsplit(raw)
         port = url.port
@@ -71,6 +77,29 @@ def _connection():
     return conn
 
 
+def _establish_tunnel(conn):
+    """Connect to the proxy and complete only the HTTP CONNECT tunnel stage.
+
+    Target TLS handshakes happen after `_tunnel()` returns and must not be classified as proxy errors.
+    """
+    try:
+        conn.sock = conn._create_connection((conn.host, conn.port), conn.timeout, conn.source_address)
+        try:
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as exc:
+            if getattr(exc, 'errno', None) != getattr(socket, 'ENOPROTOOPT', -1):
+                raise
+        conn._tunnel()
+    except (OSError, http.client.HTTPException) as exc:
+        raise JevProxyConnectionError('TypeSafe proxy CONNECT failed: ' + str(exc)) from exc
+
+
+def _wrap_target_tls(conn):
+    """TLS handshake with the target over the established tunnel; failures are ordinary network errors."""
+    server_hostname = conn._tunnel_host or conn.host
+    conn.sock = conn._context.wrap_socket(conn.sock, server_hostname=server_hostname)
+
+
 def request(body):
     headers = {'Authorization': 'Bearer ' + os.environ['TYPESAFE_API_KEY'].strip(),
                'Content-Type': 'application/json'}
@@ -80,12 +109,9 @@ def request(body):
     uses_proxy = bool(getattr(conn, '_jev_uses_proxy', False))
     try:
         if uses_proxy:
-            # Tunnel failures belong to the CONNECT/proxy stage only.
-            try:
-                conn.connect()
-            except (OSError, http.client.HTTPException) as exc:
-                raise JevProxyConnectionError('TypeSafe proxy CONNECT failed: ' + str(exc)) from exc
-        # After the tunnel is established, request/response timeouts are ordinary network errors.
+            _establish_tunnel(conn)
+            _wrap_target_tls(conn)
+        # After tunnel + TLS are established, request/response timeouts are ordinary network errors.
         conn.request('POST', '/v1/systemone', json.dumps(body, ensure_ascii=False).encode(), headers)
         response = conn.getresponse()
         if response.status != 200:
