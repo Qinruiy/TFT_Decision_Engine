@@ -333,6 +333,15 @@ def apply_dark_titlebar(widget):
 
 
 _OVERLAY_ALLOW_CAPTURE = False
+_USER32 = None
+
+
+def _user32():
+    """Shared user32 WinDLL bound with use_last_error=True so last-error checks sync."""
+    global _USER32
+    if _USER32 is None:
+        _USER32 = ctypes.WinDLL("user32", use_last_error=True)
+    return _USER32
 
 
 def overlay_allow_capture() -> bool:
@@ -383,15 +392,16 @@ def _configure_win32_fn(fn, argtypes, restype):
         pass
 
 
-def _get_extended_style(user, hwnd):
-    """Read GWL_EXSTYLE with SetLastError(0) / error checking; return None on failure."""
+def _get_extended_style(user, hwnd, index=-20):
+    """Read a window long with SetLastError(0) / error checking; return None on failure."""
     try:
         get_ptr, _set_ptr = _resolve_extended_style_api(user)
         if get_ptr is None:
             return None
         _configure_win32_fn(get_ptr, [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t)
         _clear_last_error()
-        value = get_ptr(wintypes.HWND(hwnd), -20)
+        hwnd_value = getattr(hwnd, "value", hwnd)
+        value = get_ptr(wintypes.HWND(hwnd_value), int(index))
         error = _read_last_error()
         if type(value) is not int:
             return None
@@ -410,7 +420,8 @@ def _set_extended_style(user, hwnd, value):
             return False
         _configure_win32_fn(set_ptr, [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t], ctypes.c_ssize_t)
         _clear_last_error()
-        result = set_ptr(wintypes.HWND(hwnd), -20, int(value))
+        hwnd_value = getattr(hwnd, "value", hwnd)
+        result = set_ptr(wintypes.HWND(hwnd_value), -20, int(value))
         error = _read_last_error()
         if type(result) is not int:
             return False
@@ -490,7 +501,7 @@ def apply_overlay_capture_visibility(widget, allow_capture: bool | None = None) 
     ok = False
     try:
         hwnd = int(widget.winId())
-        user = ctypes.windll.user32
+        user = _user32()
         affinity = 0x00000000 if allow else 0x00000011
         ok = _set_display_affinity_hwnd(user, hwnd, affinity)
     except Exception:
@@ -505,7 +516,9 @@ def configure_overlay_win32(widget):
     """Configure an overlay QWidget with NOACTIVATE, TOOLWINDOW, owner detach, and capture affinity."""
     try:
         hwnd = int(widget.winId())
-        user = ctypes.windll.user32
+        user = _user32()
+        if user is None:
+            return 0, False
         ex_style = _get_extended_style(user, hwnd)
         if ex_style is None:
             return 0, False
@@ -580,7 +593,7 @@ def show_overlay_noactivate(widget) -> bool:
             widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
             widget.show()
         try:
-            user = ctypes.windll.user32
+            user = _user32()
             user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                           ctypes.c_int, ctypes.c_int, wintypes.UINT]
             # HWND_TOPMOST (-1), SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW
@@ -597,7 +610,7 @@ def detach_and_activate_topmost(widget):
     """Bring an independent floating window (F7 quick lookup) to front even when main window is minimized."""
     try:
         hwnd = int(widget.winId())
-        user = ctypes.windll.user32
+        user = _user32()
         kernel = ctypes.windll.kernel32
         set_ptr = user.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else user.SetWindowLongW
         set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]

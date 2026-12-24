@@ -52,7 +52,7 @@ def test_apply_overlay_capture_visibility_checks_system_call_result(monkeypatch)
     from tft_assistant.qt_ui import theme
 
     user = _LayeredWindowWin32(exstyle=0x00000000, set_ok=False)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    monkeypatch.setattr(theme, "_USER32", user)
     widget = SimpleNamespace(winId=lambda: 123, excluded_from_capture=True)
     assert theme.apply_overlay_capture_visibility(widget, False) is False
     assert widget.excluded_from_capture is False
@@ -78,7 +78,7 @@ class _LayeredWindowWin32:
 
     def __init__(self, *, exstyle=0x00080088, set_ok=True, query_value=None,
                  restore_fail=False, restore_no_op=False, get_fail=False,
-                 ignore_affinity_writes=False, on_affinity=None):
+                 restore_read_fail=False, ignore_affinity_writes=False, on_affinity=None):
         import ctypes
 
         self._ctypes = ctypes
@@ -90,6 +90,7 @@ class _LayeredWindowWin32:
         self.restore_fail = restore_fail
         self.restore_no_op = restore_no_op
         self.get_fail = get_fail
+        self.restore_read_fail = restore_read_fail
         self.ignore_affinity_writes = ignore_affinity_writes
         self.on_affinity = on_affinity
         self._cleared_layered = False
@@ -100,7 +101,7 @@ class _LayeredWindowWin32:
         self.SetWindowLongPtrW = _FakeWin32Fn(self._set_long)
 
     def _get_long(self, hwnd, index):
-        if self.get_fail:
+        if self.get_fail or (self.restore_read_fail and self._cleared_layered):
             self._ctypes.set_last_error(5)
             return 0
         if index == -20:
@@ -158,7 +159,7 @@ def test_layered_overlay_clears_ws_ex_layered_for_affinity_and_restores_it(monke
     from tft_assistant.qt_ui import theme
 
     user = _LayeredWindowWin32()
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    monkeypatch.setattr(theme, "_USER32", user)
     widget = SimpleNamespace(winId=lambda: 777, excluded_from_capture=False)
     assert theme.apply_overlay_capture_visibility(widget, False) is True
     assert widget.excluded_from_capture is True
@@ -190,7 +191,7 @@ def test_layered_overlay_affinity_failure_or_query_mismatch_fails_closed(monkeyp
 
     # SetWindowDisplayAffinity returns False -> fail closed and restore WS_EX_LAYERED.
     user = _LayeredWindowWin32(set_ok=False)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    monkeypatch.setattr(theme, "_USER32", user)
     widget = SimpleNamespace(winId=lambda: 778, excluded_from_capture=True)
     assert theme.apply_overlay_capture_visibility(widget, False) is False
     assert widget.excluded_from_capture is False
@@ -198,7 +199,7 @@ def test_layered_overlay_affinity_failure_or_query_mismatch_fails_closed(monkeyp
 
     # Set succeeds but GetWindowDisplayAffinity query does not match -> fail closed.
     mismatch = _LayeredWindowWin32(query_value=0)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=mismatch), raising=False)
+    monkeypatch.setattr(theme, "_USER32", mismatch)
     widget.excluded_from_capture = True
     assert theme.apply_overlay_capture_visibility(widget, False) is False
     assert widget.excluded_from_capture is False
@@ -206,7 +207,7 @@ def test_layered_overlay_affinity_failure_or_query_mismatch_fails_closed(monkeyp
 
     # Write silently ignored: Set returns success but readback stays old affinity -> fail closed.
     ignored = _LayeredWindowWin32(ignore_affinity_writes=True)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=ignored), raising=False)
+    monkeypatch.setattr(theme, "_USER32", ignored)
     widget.excluded_from_capture = True
     assert theme.apply_overlay_capture_visibility(widget, False) is False
     assert widget.excluded_from_capture is False
@@ -214,7 +215,7 @@ def test_layered_overlay_affinity_failure_or_query_mismatch_fails_closed(monkeyp
 
     # configure_overlay_win32 also fails closed and keeps the layered style intact.
     fail_user = _LayeredWindowWin32(set_ok=False)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=fail_user), raising=False)
+    monkeypatch.setattr(theme, "_USER32", fail_user)
     frame = SimpleNamespace(winId=lambda: 779)
     hwnd, excluded = theme.configure_overlay_win32(frame)
     assert hwnd == 779 and excluded is False
@@ -226,7 +227,7 @@ def test_configure_overlay_win32_succeeds_on_layered_window(monkeypatch):
     from tft_assistant.qt_ui import theme
 
     user = _LayeredWindowWin32()
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    monkeypatch.setattr(theme, "_USER32", user)
     frame = SimpleNamespace(winId=lambda: 780)
     hwnd, excluded = theme.configure_overlay_win32(frame)
     assert hwnd == 780 and excluded is True
@@ -236,13 +237,124 @@ def test_configure_overlay_win32_succeeds_on_layered_window(monkeypatch):
     assert user.exstyle & 0x08000080 == 0x08000080
 
 
+def test_real_windll_last_error_binding_distinguishes_zero_value_and_error(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+    from tft_assistant.qt_ui import theme
+
+    monkeypatch.setattr(theme, "_USER32", None)
+    real_user = theme._user32()
+    assert isinstance(real_user, ctypes.WinDLL)
+    real_user.GetDesktopWindow.restype = wintypes.HWND
+    get = real_user.GetWindowLongPtrW
+    get.argtypes = [wintypes.HWND, ctypes.c_int]
+    get.restype = ctypes.c_ssize_t
+
+    invalid = wintypes.HWND(0x7FFFFFFF)
+    ctypes.set_last_error(0)
+    value = get(invalid, -20)
+    error = ctypes.get_last_error()
+    assert value == 0 and error != 0
+    assert theme._get_extended_style(real_user, invalid) is None
+
+    desktop = wintypes.HWND(real_user.GetDesktopWindow())
+    assert desktop.value
+    ctypes.set_last_error(0)
+    value = get(desktop, -20)
+    error = ctypes.get_last_error()
+    assert value == 0 and error == 0
+    assert theme._get_extended_style(real_user, desktop) == 0
+    # A legitimate zero-valued window long with last-error 0 is a valid read, not failure.
+    ctypes.set_last_error(0)
+    value = get(desktop, -21)
+    error = ctypes.get_last_error()
+    assert value == 0 and error == 0
+    assert theme._get_extended_style(real_user, desktop, index=-21) == 0
+
+
+def test_layered_restore_pre_read_failure_fails_closed_without_style_overwrite(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import theme
+
+    user = _LayeredWindowWin32(exstyle=0x08080088, restore_read_fail=True)
+    monkeypatch.setattr(theme, "_USER32", user)
+    monkeypatch.setattr(theme, "_OVERLAY_ALLOW_CAPTURE", False)
+    widget = SimpleNamespace(winId=lambda: 786, excluded_from_capture=True)
+    assert theme.apply_overlay_capture_visibility(widget, False) is False
+    assert widget.excluded_from_capture is False
+    # Restore-before-read failed: no restore write may be attempted with a fabricated 0 style.
+    after_aff_index = next(i for i, c in enumerate(user.calls) if c[0] == "set_affinity")
+    restore_writes = [c for c in user.calls[after_aff_index + 1:] if c[0] == "set_long"]
+    assert restore_writes == []
+    # Other style bits (NOACTIVATE / TOOLWINDOW) were never overwritten by a zero template.
+    assert user.exstyle & 0x08000000
+    assert user.exstyle & 0x00000080
+    assert not any(c[0] == "set_long" and c[2] == 0 for c in user.calls)
+
+
+def test_restore_pre_read_failure_hides_and_warns_via_real_app_path(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import app as app_module, theme
+
+    statuses, records = [], []
+    flags = {"overlay": True, "detail": True, "shop": True}
+
+    class _Widget:
+        def __init__(self, name):
+            self.name = name
+            self.excluded_from_capture = True
+
+        def winId(self):
+            return 950 + len(self.name)
+
+        def isVisible(self):
+            return flags[self.name]
+
+        def hide_overlay(self):
+            flags[self.name] = False
+
+        def hide_popup(self):
+            flags[self.name] = False
+
+        def hide(self):
+            flags[self.name] = False
+
+    overlay, detail, shop = _Widget("overlay"), _Widget("detail"), _Widget("shop")
+    overlay.detail_popup = detail
+    dummy = SimpleNamespace(
+        recording_mode=True, overlay_prefs={}, overlay=overlay, shop_highlight=shop,
+        _persist_overlay_flags=lambda: None, set_status=statuses.append,
+        _hide_unprotected_overlay=lambda widget: app_module.QtApp._hide_unprotected_overlay(dummy, widget),
+        _capture_failures=lambda: app_module.QtApp._capture_failures(dummy),
+    )
+    _bind_capture_methods(dummy, app_module)
+    user = _LayeredWindowWin32(exstyle=0x08080088, restore_read_fail=True)
+    monkeypatch.setattr(theme, "_USER32", user)
+    monkeypatch.setattr(theme, "_OVERLAY_ALLOW_CAPTURE", False)
+    monkeypatch.setattr(app_module.debug, "record", lambda *a, **kw: records.append((a, kw)))
+
+    app_module.QtApp.set_recording_mode(dummy, False)
+    assert flags == {"overlay": False, "detail": False, "shop": False}
+    assert all(w.excluded_from_capture is False for w in (overlay, detail, shop))
+    assert set(dummy._capture_protection_failures) == {"悬浮窗", "详情弹窗", "商店高亮框"}
+    assert all(entry["hidden"] for entry in dummy._capture_protection_failures.values())
+    warning = dummy._capture_protection_warning
+    for label in ("悬浮窗", "详情弹窗", "商店高亮框"):
+        assert label in warning
+    assert "警告" in statuses[-1] and "已恢复" not in statuses[-1]
+    assert user.exstyle & 0x08000000 and user.exstyle & 0x00000080
+    assert not any(c[0] == "set_long" and c[2] == 0 for c in user.calls)
+    failure = next(kw for a, kw in records if a and a[0] == "overlay.capture_protection_restore_failed")
+    assert failure["failed"] == ["悬浮窗", "详情弹窗", "商店高亮框"]
+
+
 def test_layered_restore_failure_or_missing_readback_fails_closed(monkeypatch):
     from types import SimpleNamespace
     from tft_assistant.qt_ui import theme
 
     # Restore write returns 0 with LastError != 0 -> overall failure.
     restore_fail = _LayeredWindowWin32(restore_fail=True)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=restore_fail), raising=False)
+    monkeypatch.setattr(theme, "_USER32", restore_fail)
     widget = SimpleNamespace(winId=lambda: 781, excluded_from_capture=True)
     assert theme.apply_overlay_capture_visibility(widget, False) is False
     assert widget.excluded_from_capture is False
@@ -250,7 +362,7 @@ def test_layered_restore_failure_or_missing_readback_fails_closed(monkeypatch):
 
     # Restore write reports success but final extstyle readback misses WS_EX_LAYERED.
     restore_noop = _LayeredWindowWin32(restore_no_op=True)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=restore_noop), raising=False)
+    monkeypatch.setattr(theme, "_USER32", restore_noop)
     widget.excluded_from_capture = True
     assert theme.apply_overlay_capture_visibility(widget, False) is False
     assert widget.excluded_from_capture is False
@@ -258,7 +370,7 @@ def test_layered_restore_failure_or_missing_readback_fails_closed(monkeypatch):
 
     # GetWindowLongPtrW failure fails closed before any affinity call.
     get_fail = _LayeredWindowWin32(get_fail=True)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=get_fail), raising=False)
+    monkeypatch.setattr(theme, "_USER32", get_fail)
     widget.excluded_from_capture = True
     assert theme.apply_overlay_capture_visibility(widget, False) is False
     assert widget.excluded_from_capture is False
@@ -266,7 +378,7 @@ def test_layered_restore_failure_or_missing_readback_fails_closed(monkeypatch):
 
     # configure_overlay_win32 fails closed on restore failure too.
     cfg_restore_fail = _LayeredWindowWin32(restore_fail=True)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=cfg_restore_fail), raising=False)
+    monkeypatch.setattr(theme, "_USER32", cfg_restore_fail)
     frame = SimpleNamespace(winId=lambda: 782)
     hwnd, excluded = theme.configure_overlay_win32(frame)
     assert hwnd == 782 and excluded is False
@@ -282,7 +394,7 @@ def test_layered_concurrent_style_changes_are_preserved_by_bitwise_restore(monke
         user.exstyle = (user.exstyle | 0x00000008) & ~0x00000080
 
     user = _LayeredWindowWin32(exstyle=0x00080088, on_affinity=mutate_style)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    monkeypatch.setattr(theme, "_USER32", user)
     widget = SimpleNamespace(winId=lambda: 783, excluded_from_capture=False)
     assert theme.apply_overlay_capture_visibility(widget, False) is True
     assert widget.excluded_from_capture is True
@@ -304,7 +416,7 @@ def test_layered_affinity_readback_mismatch_after_restore_fails_closed(monkeypat
 
     # Readback happens after layered restore, but reports stale affinity -> fail closed.
     user = _LayeredWindowWin32(query_value=0)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    monkeypatch.setattr(theme, "_USER32", user)
     widget = SimpleNamespace(winId=lambda: 784, excluded_from_capture=True)
     assert theme.apply_overlay_capture_visibility(widget, False) is False
     assert widget.excluded_from_capture is False
@@ -315,7 +427,7 @@ def test_layered_affinity_readback_mismatch_after_restore_fails_closed(monkeypat
 
     # Recording-mode allow (WDA_NONE) with mismatched readback 17 also fails closed.
     user2 = _LayeredWindowWin32(query_value=0x11)
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user2), raising=False)
+    monkeypatch.setattr(theme, "_USER32", user2)
     widget.excluded_from_capture = True
     assert theme.apply_overlay_capture_visibility(widget, True) is False
     assert widget.excluded_from_capture is False
@@ -361,7 +473,7 @@ def test_recording_mode_restore_theme_failure_hides_shown_window_and_warns(monke
     )
     _bind_capture_methods(dummy, app_module)
     user = _LayeredWindowWin32(query_value=0)  # real theme path fails readback after restore
-    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    monkeypatch.setattr(theme, "_USER32", user)
     monkeypatch.setattr(app_module.debug, "record", lambda *a, **kw: records.append((a, kw)))
     monkeypatch.setattr(theme, "_OVERLAY_ALLOW_CAPTURE", False)
 
