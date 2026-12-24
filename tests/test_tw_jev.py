@@ -24,6 +24,13 @@ def answer(key='tempo', pick='c0', confidence=.9):
     return {'answers': {key: {'type': 'choice', 'choice': pick, 'confidence': confidence}}}
 
 
+def probe_body():
+    cat = DataStore().load()
+    body, _ = jev.plan({'stage': '4-2', 'gold': 42, 'level': 8},
+                       {'mode': 'locked'}, cat, [], 'placement', None)
+    return body
+
+
 def turn(ai, cat, now, stage='4-2', **kw):
     return ai.advise(dict(stage=stage, gold=42, level=8, **kw), {'mode': 'locked'},
                      cat, [], 'placement', None, now=now)
@@ -84,7 +91,7 @@ def _assert_proxy(factory, conn, host, port):
 def test_request_connection_direction_and_blank_env_falls_back_to_file(monkeypatch, tmp_path, env_proxy):
     _proxy_config(monkeypatch, tmp_path, env_proxy, 'http://file-proxy:7890\n')
     factory = _request_direction(monkeypatch)
-    jev.request({})
+    jev.request(probe_body())
     expected = ('env-proxy', 8080) if env_proxy == 'http://env-proxy:8080' else ('file-proxy', 7890)
     _assert_proxy(factory, factory.return_value, *expected)
 
@@ -93,7 +100,7 @@ def test_request_explicit_direct_from_env_or_file(monkeypatch, tmp_path):
     for env_proxy, file_text in (('direct', None), (None, 'direct\n'), ('  DiReCt  ', None)):
         _proxy_config(monkeypatch, tmp_path, env_proxy, file_text)
         factory = _request_direction(monkeypatch)
-        jev.request({})
+        jev.request(probe_body())
         _assert_direct(factory, factory.return_value)
 
 
@@ -121,7 +128,7 @@ def test_missing_empty_or_invalid_proxy_fails_closed(monkeypatch, tmp_path, env_
     _proxy_config(monkeypatch, tmp_path, env_proxy, file_text)
     factory = _request_direction(monkeypatch)
     with pytest.raises(jev.JevProxyConfigError):
-        jev.request({})
+        jev.request(probe_body())
     factory.assert_not_called()
 
 
@@ -132,7 +139,7 @@ def test_invalid_encoding_proxy_config_is_config_error(monkeypatch, tmp_path):
     monkeypatch.delenv('TYPESAFE_API_PROXY', raising=False)
     factory = _request_direction(monkeypatch)
     with pytest.raises(jev.JevProxyConfigError):
-        jev.request({})
+        jev.request(probe_body())
     factory.assert_not_called()
 
 
@@ -142,7 +149,7 @@ def test_failed_proxy_never_retries_direct(monkeypatch, tmp_path):
     conn = factory.return_value
     conn._tunnel.side_effect = OSError('Tunnel connection failed: 403 Forbidden')
     with pytest.raises(jev.JevProxyConnectionError) as exc_info:
-        jev.request({})
+        jev.request(probe_body())
     assert isinstance(exc_info.value, OSError)
     factory.assert_called_once_with('localhost', 7890, timeout=4)
     conn.set_tunnel.assert_called_once_with('api.typesafe.ai', 443)
@@ -158,7 +165,7 @@ def test_post_tunnel_timeout_is_network_not_proxy_error(monkeypatch, tmp_path):
     conn = factory.return_value
     conn.getresponse.side_effect = TimeoutError('read timed out')
     with pytest.raises(TimeoutError) as exc_info:
-        jev.request({})
+        jev.request(probe_body())
     assert not isinstance(exc_info.value, jev.JevProxyConnectionError)
     conn._tunnel.assert_called_once()
     conn._context.wrap_socket.assert_called_once()
@@ -172,7 +179,7 @@ def test_target_tls_handshake_timeout_is_network_not_proxy_error(monkeypatch, tm
     conn = factory.return_value
     conn._context.wrap_socket.side_effect = TimeoutError('target TLS handshake timed out')
     with pytest.raises(TimeoutError) as exc_info:
-        jev.request({})
+        jev.request(probe_body())
     assert not isinstance(exc_info.value, jev.JevProxyConnectionError)
     conn._create_connection.assert_called_once()
     conn._tunnel.assert_called_once()

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -726,6 +728,7 @@ class MatchMemoryTests(unittest.TestCase):
                 app.processEvents()
 
     def test_request_wire_validator_rejects_each_invalid_category_without_connecting(self):
+        from PIL import Image
         comp_id = self.catalog.pack["comps"][0]["id"]
         other_id = self.catalog.pack["comps"][1]["id"]
         aug_id = next(iter(self.catalog.entities["augments"]))
@@ -741,7 +744,7 @@ class MatchMemoryTests(unittest.TestCase):
                 "equipped_items": [item_ids[0]], "inventory_items": [item_ids[0]]}
         detail = {"craftable_now": [{"id": item_ids[0], "for_unit": "DA_19_Ahri", "role": "主C",
                                      "component_ids": [item_ids[0], item_ids[0]]}]}
-        with patch.dict(os.environ, {"TDE_TW": "1"}):
+        with patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV_VISION": "1"}):
             valid_locked, _ = jev.plan(scan, {"mode": "locked", "default_detail": detail},
                                        self.catalog, [aug_id], "placement", None, match_memory=memory)
             valid_comps, _ = jev.plan(scan, {"mode": "comps", "items": [
@@ -751,20 +754,19 @@ class MatchMemoryTests(unittest.TestCase):
             aug_ids = list(self.catalog.entities["augments"])
             valid_aug, _ = jev.plan(scan, {"mode": "augments", "items": [{"id": x} for x in aug_ids[1:4]]},
                                     self.catalog, [aug_ids[0]], "win", None)
-            valid_shop = {"model": "jev-latest", "state": {
-                "game": "聯盟戰棋", "season": self.catalog.season, "stage": "4-2", "goal": "優先爭取第一名",
-                "level": 8, "gold": 42, "label": "fe7132a9-label",
-            }, "questions": {"shop": {
-                "type": "choice",
-                "instructions": jev.JEV_PROMPTS["shop"],
-                "criteria": {"u0": self.catalog.display_name(champion_ids[0]), "unknown": jev.SHOP_UNKNOWN_CRITERIA},
-                "options": {"u0": self.catalog.display_name(champion_ids[0])},
-            }},
-                "assets": {"fe7132a9-label": {"type": "image", "format": "png",
-                                             "data_base64": "iVBORw0KGgo="}}}
+            shop_body, shop_labels = jev.plan(scan, {"mode": "locked"}, self.catalog, [], "placement", None)
+            shop_image = Image.new("RGB", (160, 40), (10, 20, 30))
+            shop_image.info["tde_shop_crop"] = True
+            shop_scan = dict(scan, shop_units=["DA_19_Ahri", None, None, None, None],
+                             shop_raw=["阿璃", "凱", "", "", ""])
+            self.assertTrue(jev.add_review(
+                shop_body, shop_labels,
+                ((0, self.catalog.display_name(champion_ids[0]), tuple(shop_scan["shop_units"])), shop_image),
+                self.catalog))
+            valid_shop = jev.prepare_outbound_body(shop_body, vision_authorized=True)
         for valid in (valid_locked, valid_comps, valid_aug, valid_shop):
             self.assertIsNotNone(valid)
-            jev._validate_wire_body(valid)
+            jev.prepare_outbound_body(valid, vision_authorized=True)
 
         def mutate_locked(fn):
             body = deepcopy(valid_locked); fn(body); return body
@@ -772,9 +774,26 @@ class MatchMemoryTests(unittest.TestCase):
         def mutate_memory(fn):
             return mutate_locked(lambda b: fn(b["state"]["match_memory"]))
 
+        def mutate_shop(fn):
+            body = deepcopy(valid_shop); fn(body); return body
+
+        long_comps = sorted((self.catalog.pack.get("academy") or {}).get("comps", []),
+                            key=lambda c: -len(str(c.get("id"))))[:4]
+        long_augs = sorted(self.catalog.entities["augments"], key=len, reverse=True)[:4]
+        memory_too_long = {"generation": 1, "core_comp": long_comps[0]["id"],
+                           "augments": long_augs,
+                           "abandoned_comps": [{"comp": c["id"], "reason": "玩家排除同行"} for c in long_comps[1:4]],
+                           "recent": [{"stage": "8-9", "hp": 9999, "gold": 9999, "level": 99,
+                                       "streak": 20, "trend": "hp+9999,gold+9999,lvl+99"} for _ in range(4)]}
+        self.assertGreater(len(json.dumps(memory_too_long, ensure_ascii=False)), jev.JEV_MEMORY_MAX_CHARS)
+
         cases = {
             "top_level_unknown": mutate_locked(lambda b: b.update(extra="SECRET")),
+            "missing_model": mutate_locked(lambda b: b.pop("model")),
+            "missing_state": mutate_locked(lambda b: b.pop("state")),
+            "missing_questions": mutate_locked(lambda b: b.pop("questions")),
             "state_unknown_field": mutate_locked(lambda b: b["state"].update(secret="SECRET")),
+            "state_missing_required": mutate_locked(lambda b: b["state"].pop("goal")),
             "state_stage_nested": mutate_locked(lambda b: b["state"].update(stage={"x": "SECRET"})),
             "state_stage_stage1": mutate_locked(lambda b: b["state"].update(stage="1-4")),
             "state_goal_arbitrary": mutate_locked(lambda b: b["state"].update(goal="SECRET")),
@@ -785,6 +804,7 @@ class MatchMemoryTests(unittest.TestCase):
             "state_local_plan_arbitrary": mutate_locked(lambda b: b["state"]["local_plan"].update(current="SECRET_PACING")),
             "state_local_plan_nested": mutate_locked(lambda b: b["state"]["local_plan"].update(levels={"x": "SECRET"})),
             "state_label_arbitrary": mutate_locked(lambda b: b["state"].update(label="SECRET")),
+            "memory_missing_generation": mutate_memory(lambda m: m.pop("generation")),
             "memory_generation_bool": mutate_memory(lambda m: m.update(generation=True)),
             "memory_core_comp_dict": mutate_memory(lambda m: m.update(core_comp={"id": comp_id})),
             "memory_core_comp_unknown": mutate_memory(lambda m: m.update(core_comp="SECRET_CUSTOM")),
@@ -799,25 +819,51 @@ class MatchMemoryTests(unittest.TestCase):
             "memory_recent_hp_bool": mutate_memory(lambda m: m["recent"][0].update(hp=True)),
             "memory_recent_hp_dict": mutate_memory(lambda m: m["recent"][0].update(hp={"x": 1})),
             "memory_recent_trend_arbitrary": mutate_memory(lambda m: m["recent"][0].update(trend="SECRET")),
+            "memory_no_content_fields": mutate_memory(lambda m: [m.pop(k, None) for k in ("core_comp", "augments", "abandoned_comps", "recent")]),
+            "memory_exceeds_480_chars": mutate_locked(lambda b: b["state"].update(match_memory=memory_too_long)),
             "questions_unknown_key": mutate_locked(lambda b: b["questions"].update(hack={"type": "choice"})),
             "questions_instructions_arbitrary": mutate_locked(lambda b: b["questions"]["tempo"].update(instructions="SECRET")),
             "questions_criteria_arbitrary": mutate_locked(lambda b: b["questions"]["tempo"]["criteria"].update(c0="SECRET")),
             "questions_criteria_nested": mutate_locked(lambda b: b["questions"]["tempo"]["criteria"].update(c0={"x": "SECRET"})),
             "questions_unknown_criteria_arbitrary": mutate_locked(lambda b: b["questions"]["tempo"]["criteria"].update(unknown="SECRET")),
             "team_criteria_arbitrary": (lambda b: (b["questions"]["team"]["criteria"].update(c0="SECRET"), b)[1])(deepcopy(valid_comps)),
+            "team_criteria_literal_eval_comment": (lambda b: (
+                b["questions"]["team"]["criteria"].update(
+                    c0=b["questions"]["team"]["criteria"]["c0"] + " # SECRET"), b)[1])(deepcopy(valid_comps)),
             "augment_criteria_arbitrary": (lambda b: (b["questions"]["augment"]["criteria"].update(c0="SECRET"), b)[1])(deepcopy(valid_aug)),
-            "shop_options_nested": (lambda b: (b["questions"]["shop"]["options"].update(u0={"x": "SECRET"}), b)[1])(deepcopy(valid_shop)),
-            "shop_criteria_mismatch": (lambda b: (b["questions"]["shop"]["criteria"].update(u0="SECRET"), b)[1])(deepcopy(valid_shop)),
-            "assets_bad_base64": (lambda b: (b["assets"]["fe7132a9-label"].update(data_base64="!!!"), b)[1])(deepcopy(valid_shop)),
-            "assets_non_png": (lambda b: (b["assets"]["fe7132a9-label"].update(data_base64="U0VDUkVU"), b)[1])(deepcopy(valid_shop)),
+            "shop_options_nested": mutate_shop(lambda b: b["questions"]["shop"]["options"].update(u0={"x": "SECRET"})),
+            "shop_criteria_mismatch": mutate_shop(lambda b: b["questions"]["shop"]["criteria"].update(u0="SECRET")),
+            "shop_without_assets": mutate_shop(lambda b: b.pop("assets")),
+            "assets_without_shop": mutate_shop(lambda b: [b["questions"].pop("shop"), b["state"].pop("label")]),
+            "assets_without_label": mutate_shop(lambda b: b["state"].pop("label")),
+            "assets_extra_ref": mutate_shop(lambda b: b["assets"].update(
+                other=deepcopy(b["assets"]["fe7132a9-label"]))),
+            "assets_bad_base64": mutate_shop(lambda b: b["assets"]["fe7132a9-label"].update(data_base64="!!!")),
+            "assets_non_png": mutate_shop(lambda b: b["assets"]["fe7132a9-label"].update(data_base64="U0VDUkVU")),
         }
         factory = Mock()
-        env = {"TDE_TW": "1", "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct"}
+        env = {"TDE_TW": "1", "TDE_JEV_VISION": "1", "TYPESAFE_API_KEY": "test",
+               "TYPESAFE_API_PROXY": "direct"}
         with patch.dict(os.environ, env), patch.object(jev.http.client, "HTTPSConnection", factory):
             for name, body in cases.items():
                 with self.subTest(case=name):
                     with self.assertRaises(ValueError):
                         jev.request(body)
+                    factory.assert_not_called()
+            # Forged asset that was never produced by trusted shop_crop/add_review is rejected.
+            forged_image = Image.new("RGB", (160, 40), (99, 88, 77))
+            buf = io.BytesIO(); forged_image.save(buf, format="PNG")
+            forged = mutate_shop(lambda b: b["assets"]["fe7132a9-label"].update(
+                data_base64=base64.b64encode(buf.getvalue()).decode("ascii")))
+            with self.subTest(case="assets_untrusted_source"):
+                with self.assertRaises(ValueError):
+                    jev.request(forged)
+                factory.assert_not_called()
+            # Same asset without vision authorization is rejected before connecting.
+            with patch.dict(os.environ, {"TDE_JEV_VISION": "0"}):
+                with self.subTest(case="assets_unlicensed_vision"):
+                    with self.assertRaises(ValueError):
+                        jev.request(valid_shop)
                     factory.assert_not_called()
 
     def test_rotation_replay_same_match_markers_keep_epoch_budget_and_overlay(self):
@@ -1138,6 +1184,314 @@ class MatchMemoryTests(unittest.TestCase):
                     self.assertEqual(len(win.match_memory.export()["snapshots"]), 1)
                     win.jev.blocked = True
                     self.assertFalse(QtApp._jev_runtime_enabled(win))
+            finally:
+                win.close()
+                app.processEvents()
+
+    def _network_factory(self, bodies, headers_log=None):
+        def factory(*args, **kwargs):
+            conn = Mock()
+            conn.source_address = None
+            conn.timeout = 4
+            conn._jev_uses_proxy = False
+
+            def request(method, path, payload, headers):
+                body = json.loads(payload.decode("utf-8"))
+                bodies.append(body)
+                if headers_log is not None:
+                    headers_log.append(dict(headers))
+                answers = {}
+                for key in body.get("questions", {}):
+                    pick = "u0" if key == "shop" else "c0"
+                    answers[key] = {"type": "choice", "choice": pick, "confidence": 0.95}
+                conn._pending = {"answers": answers}
+
+            conn.request.side_effect = request
+            response = Mock(status=200)
+            response.read.side_effect = lambda *args: json.dumps(conn._pending).encode()
+            conn.getresponse.return_value = response
+            return conn
+        return factory
+
+    def test_valid_shop_review_real_request_deducts_budget_once_with_overlay(self):
+        from PIL import Image
+        from PySide6.QtWidgets import QApplication
+        from tft_assistant import capture
+        from tft_assistant.overlay_model import DEFAULT_OVERLAY_PREFS
+        from tft_assistant.qt_ui.app import QtApp
+        from tft_assistant.tw_session import SessionTracker
+
+        def marker(phase, minute=10):
+            return (f"[2026.12.23-17.{minute:02}.19:315][ 45]TFT: [Client] "
+                    f"TFTLobbySubsystem_123: Entering LobbyState[ETFTLobbyState::{phase}]\r\n").encode()
+
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        bodies = []
+        headers_log = []
+        with tempfile.TemporaryDirectory(prefix="tde-shop-vision-") as td, \
+             patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV": "1", "TDE_JEV_VISION": "1",
+                                     "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct"}), \
+             patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False), \
+             patch("tft_assistant.qt_ui.app.load_overlay_prefs", return_value=dict(DEFAULT_OVERLAY_PREFS)), \
+             patch("tft_assistant.qt_ui.app.save_overlay_prefs"), \
+             patch.object(QtApp, "save_strategy"), \
+             patch.object(QtApp, "_ensure_visual_assets", lambda self, catalog: None), \
+             patch("tft_assistant.capture.is_foreground", return_value=True), \
+             patch.object(jev.http.client, "HTTPSConnection", self._network_factory(bodies, headers_log)), \
+             patch.object(jev.debug, "record", lambda *a, **kw: None):
+            log = Path(td) / "TFT.log"
+            log.write_bytes(marker("Frontend", 5) + marker("InGame", 10))
+            tracker = SessionTracker(log)
+            win = QtApp(start_hotkeys=False, session=tracker)
+            try:
+                for name in ("_auto_timer", "_shop_timer", "_drain_timer", "_aug_cursor_timer", "_update_timer"):
+                    timer = getattr(win, name, None)
+                    if timer:
+                        timer.stop()
+                win.windows = [capture.Window(1, "TFT", 2560, 1369)]
+                win.window_picker.clear()
+                win.window_picker.addItem("TFT · 2560×1369")
+                win.window_picker.setCurrentIndex(0)
+                win.overlay_manual_show = True
+                champions = list(self.catalog.entities["champions"])
+                scan = {"stage": "4-2", "level": 8, "gold": 42,
+                        "roster_ids": [champions[0]], "equipped_items": [], "inventory_items": [],
+                        "traits": [], "recap_units": [], "elapsed_ms": 80.0,
+                        "shop_units": ["A", None, "B", None, None],
+                        "shop_raw": ["A", "凱", "B", "", ""]}
+                frame = Image.new("RGB", (3840, 2160), (12, 18, 24))
+                frame.info["tde_window_capture"] = True
+                crop = jev.shop_crop(frame, scan)
+                self.assertIsNotNone(crop)
+                self.assertTrue(crop[1].info.get("tde_shop_crop"))
+                win.jev.observe(scan, crop)
+                win.jev.observe(scan, crop)
+                win.last_board_scan = scan
+                win.last_board_scan_time = time.monotonic()
+                win.update_overlay()
+                deadline = time.time() + 3
+                while win.jev.results.empty() and time.time() < deadline:
+                    time.sleep(0.01)
+                win.update_overlay()
+                self.assertEqual(len(bodies), 1)
+                self.assertEqual(win.jev.used, 1)
+                self.assertEqual(win.jev.blocked, False)
+                sent = bodies[0]
+                self.assertNotIn("_review_source", sent)
+                self.assertEqual(sent["state"]["label"], "fe7132a9-label")
+                self.assertIn("fe7132a9-label", sent["assets"])
+                self.assertEqual(sent["assets"]["fe7132a9-label"]["type"], "image")
+                self.assertIn("shop", sent["questions"])
+                self.assertIn("options", sent["questions"]["shop"])
+                self.assertTrue(sent["questions"]["shop"]["options"])
+                self.assertTrue(headers_log and headers_log[0].get("TypeSafe-Danger-Zone-Images") == "true")
+                # Store state/versions only one budget unit was spent; render shows final Jev tip.
+                self.assertTrue((win.overlay._last_payload or {}).get("jev_tip"))
+                self.assertTrue(any(w.text().startswith("Jev ·")
+                                    for w in win.overlay.findChildren(type(win.overlay.hud_label))))
+                # Invalid local payload must be rejected BEFORE budget deduction or dispatch.
+                before_used = win.jev.used
+                with patch.object(jev, "plan", return_value=({"model": "budget-must-not-decrement",
+                                                               "state": {}, "questions": {}},
+                                                              {"tempo": {"c0": "x"}})):
+                    bad_scan = dict(scan, roster_ids=[champions[1]])
+                    win.last_board_scan = bad_scan
+                    win.last_board_scan_time = time.monotonic()
+                    win.jev.observe(bad_scan, None)
+                    win.update_overlay()
+                self.assertEqual(win.jev.used, before_used)
+                self.assertEqual(len(bodies), 1)
+            finally:
+                win.close()
+                app.processEvents()
+
+    def test_request_reencodes_assets_strips_tail_and_rebuilds_canonical_payload(self):
+        from PIL import Image
+        champions = list(self.catalog.entities["champions"])
+        scan = {"stage": "4-2", "level": 8, "gold": 42, "roster_ids": [champions[0]],
+                "shop_units": ["A", None, None, None, None],
+                "shop_raw": ["A", "凱", "", "", ""]}
+        body, labels = jev.plan(scan, {"mode": "locked"}, self.catalog, [], "placement", None)
+        image = Image.new("RGB", (160, 40), (20, 30, 40))
+        image.info["tde_shop_crop"] = True
+        self.assertTrue(jev.add_review(
+            body, labels, ((0, self.catalog.display_name(champions[0]),
+                            tuple(scan["shop_units"])), image), self.catalog))
+        self.assertIn("_review_source", body)
+        with patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV_VISION": "1"}):
+            canonical = jev.prepare_outbound_body(body, vision_authorized=True)
+        self.assertNotIn("_review_source", canonical)
+        self.assertIsNot(canonical, body)
+        # Canonical output is a fresh reconstruction; mutating the original does not alter it.
+        body["state"]["stage"] = "2-1"
+        self.assertEqual(canonical["state"]["stage"], "4-2")
+        self.assertEqual(canonical["state"]["label"], "fe7132a9-label")
+        clean_b64 = canonical["assets"]["fe7132a9-label"]["data_base64"]
+        clean_png = base64.b64decode(clean_b64)
+        self.assertTrue(clean_png.endswith(b"IEND\xaeB`\x82"))
+        # Append a forbidden trailing payload and re-encode; validator must strip it.
+        tailed = deepcopy(canonical)
+        raw = clean_png + b"SECRET_TRAILING_PAYLOAD"
+        tailed["assets"]["fe7132a9-label"]["data_base64"] = base64.b64encode(raw).decode("ascii")
+        bodies = []
+        canonical_snapshot = deepcopy(canonical)
+        with patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV_VISION": "1",
+                                     "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct"}), \
+             patch.object(jev.http.client, "HTTPSConnection", self._network_factory(bodies)):
+            result = jev.request(tailed)
+        self.assertIn("answers", result)
+        self.assertEqual(len(bodies), 1)
+        sent = bodies[0]
+        sent_png = base64.b64decode(sent["assets"]["fe7132a9-label"]["data_base64"])
+        self.assertNotIn(b"SECRET_TRAILING_PAYLOAD", sent_png)
+        self.assertEqual(sent_png, clean_png)
+        self.assertNotIn("SECRET_TRAILING_PAYLOAD", json.dumps(sent, ensure_ascii=False))
+        # prepare_outbound_body rebuilt a fresh canonical payload not tied to the caller object.
+        self.assertEqual(canonical, canonical_snapshot)
+
+    def test_settled_match_replay_and_empty_log_uncertain_flow_e2e(self):
+        from PySide6.QtWidgets import QApplication
+        from tft_assistant import capture
+        from tft_assistant.overlay_model import DEFAULT_OVERLAY_PREFS
+        from tft_assistant.qt_ui.app import QtApp
+        from tft_assistant.tw_session import SessionTracker
+
+        def marker(phase, minute=10):
+            return (f"[2026.12.23-17.{minute:02}.19:315][ 45]TFT: [Client] "
+                    f"TFTLobbySubsystem_123: Entering LobbyState[ETFTLobbyState::{phase}]\r\n").encode()
+
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        bodies = []
+        with tempfile.TemporaryDirectory(prefix="tde-settled-replay-") as td, \
+             patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV": "1",
+                                     "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct"}), \
+             patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False), \
+             patch("tft_assistant.qt_ui.app.load_overlay_prefs", return_value=dict(DEFAULT_OVERLAY_PREFS)), \
+             patch("tft_assistant.qt_ui.app.save_overlay_prefs"), \
+             patch.object(QtApp, "save_strategy"), \
+             patch.object(QtApp, "_ensure_visual_assets", lambda self, catalog: None), \
+             patch("tft_assistant.capture.is_foreground", return_value=True), \
+             patch.object(jev.http.client, "HTTPSConnection", self._network_factory(bodies)), \
+             patch.object(jev.debug, "record", lambda *a, **kw: None):
+            log = Path(td) / "TFT.log"
+            log.write_bytes(marker("Frontend", 5) + marker("InGame", 10))
+            tracker = SessionTracker(log)
+            win = QtApp(start_hotkeys=False, session=tracker)
+            try:
+                for name in ("_auto_timer", "_shop_timer", "_drain_timer", "_aug_cursor_timer", "_update_timer"):
+                    timer = getattr(win, name, None)
+                    if timer:
+                        timer.stop()
+                win.windows = [capture.Window(1, "TFT", 2560, 1369)]
+                win.window_picker.clear()
+                win.window_picker.addItem("TFT · 2560×1369")
+                win.window_picker.setCurrentIndex(0)
+                win.overlay_manual_show = True
+                champions = list(self.catalog.entities["champions"])
+                old_match, old_epoch = tracker.match, tracker.match_epoch
+                gen_a = win.match_memory.generation
+                self.assertTrue(old_match)
+                scan_a = {"stage": "4-2", "level": 8, "gold": 42,
+                          "roster_ids": [champions[0]], "equipped_items": [], "inventory_items": [],
+                          "traits": [], "recap_units": [], "shop_units": [None] * 5, "elapsed_ms": 80.0}
+                win.last_board_scan = scan_a
+                win.last_board_scan_time = time.monotonic()
+                win.jev.observe(scan_a, None)
+                win.update_overlay()
+                deadline = time.time() + 3
+                while win.jev.results.empty() and time.time() < deadline:
+                    time.sleep(0.01)
+                win.update_overlay()
+                self.assertEqual(len(bodies), 1)
+                self.assertEqual(win.jev.used, 1)
+                self.assertEqual(bodies[0]["state"]["match_memory"]["generation"], gen_a)
+                self.assertTrue((win.overlay._last_payload or {}).get("jev_tip"))
+                # A settles: budget preserved, old response invalidated.
+                with log.open("ab") as stream:
+                    stream.write(marker("EndOfGameSummary", 20))
+                QtApp._poll_session(win)
+                self.assertIsNone(tracker.match)
+                self.assertEqual(tracker.match_epoch, old_epoch)
+                self.assertEqual(win.jev.used, 1)
+                gen_after_settle = win.match_memory.generation
+                self.assertIsNone(win.jev.visible)
+                # Full history replay (including settled InGame A) must not resurrect A or reset budget.
+                rotated = Path(td) / "TFT.log.1"
+                rotated.write_bytes(marker("Frontend", 5) + marker("InGame", 10)
+                                    + marker("EndOfGameSummary", 20))
+                os.replace(rotated, log)
+                QtApp._poll_session(win)
+                self.assertIsNone(tracker.match)
+                self.assertEqual(tracker.match_epoch, old_epoch)
+                self.assertEqual(win.jev.used, 1)
+                self.assertEqual(win.match_memory.generation, gen_after_settle)
+                self.assertEqual(len(bodies), 1)
+                self.assertIsNone(win.jev.visible)
+                # B begins: fresh match memory + fresh 24-request budget exactly once.
+                with log.open("ab") as stream:
+                    stream.write(marker("Frontend", 26) + marker("InGame", 32))
+                QtApp._poll_session(win)
+                self.assertEqual(tracker.match_epoch, old_epoch + 1)
+                self.assertNotEqual(tracker.match, old_match)
+                self.assertFalse(tracker.paused)
+                self.assertEqual(win.jev.used, 0)
+                gen_b = win.match_memory.generation
+                self.assertEqual(gen_b, gen_after_settle + 1)
+                QtApp._poll_session(win)
+                self.assertEqual(win.match_memory.generation, gen_b)
+                self.assertEqual(win.jev.used, 0)
+                scan_b = {"stage": "5-1", "level": 8, "gold": 42,
+                          "roster_ids": [champions[2], champions[3]], "equipped_items": [],
+                          "inventory_items": [], "traits": [], "recap_units": [],
+                          "shop_units": [None] * 5, "elapsed_ms": 80.0}
+                win.last_board_scan = scan_b
+                win.last_board_scan_time = time.monotonic()
+                win.jev.observe(scan_b, None)
+                win.overlay_manual_show = True
+                win.update_overlay()
+                deadline = time.time() + 3
+                while win.jev.results.empty() and time.time() < deadline:
+                    time.sleep(0.01)
+                win.update_overlay()
+                self.assertEqual(len(bodies), 2)
+                self.assertEqual(win.jev.used, 1)
+                self.assertEqual(bodies[-1]["state"]["match_memory"]["generation"], gen_b)
+                self.assertTrue((win.overlay._last_payload or {}).get("jev_tip"))
+                match_b = tracker.match
+                # Empty/truncated log during B: keep uncertain, pause, invalidate old responses.
+                log.write_bytes(b"")
+                QtApp._poll_session(win)
+                self.assertTrue(tracker.uncertain and tracker.paused)
+                self.assertEqual(tracker.match, match_b)
+                self.assertEqual(win.jev.used, 1)
+                gen_b_uncertain = win.match_memory.generation
+                self.assertIsNone(win.jev.visible)
+                win.update_overlay()
+                self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                self.assertEqual(len(bodies), 2)
+                # Still empty poll must remain uncertain and must not resume or reset budget.
+                QtApp._poll_session(win)
+                self.assertTrue(tracker.uncertain and tracker.paused)
+                self.assertEqual(win.jev.used, 1)
+                self.assertEqual(win.match_memory.generation, gen_b_uncertain)
+                # Replay of old B markers without any new event must not clear uncertain either.
+                log.write_bytes(marker("Frontend", 26) + marker("InGame", 32))
+                QtApp._poll_session(win)
+                self.assertTrue(tracker.uncertain and tracker.paused)
+                self.assertEqual(win.jev.used, 1)
+                self.assertEqual(win.match_memory.generation, gen_b_uncertain)
+                self.assertEqual(len(bodies), 2)
+                # A genuinely new event (match C) clears uncertain and initializes new budget once.
+                rotated_c = Path(td) / "TFT.log.2"
+                rotated_c.write_bytes(marker("Frontend", 40) + marker("InGame", 42))
+                os.replace(rotated_c, log)
+                QtApp._poll_session(win)
+                self.assertFalse(tracker.uncertain or tracker.paused)
+                self.assertEqual(tracker.match_epoch, old_epoch + 2)
+                self.assertEqual(win.jev.used, 0)
+                self.assertEqual(win.match_memory.generation, gen_b_uncertain + 1)
+                QtApp._poll_session(win)
+                self.assertEqual(win.match_memory.generation, gen_b_uncertain + 1)
             finally:
                 win.close()
                 app.processEvents()

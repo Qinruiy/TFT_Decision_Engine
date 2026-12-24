@@ -1,6 +1,7 @@
 """Opt-in TW advice. Only locally defined choices can reach the overlay."""
 import base64
 import functools
+import hashlib
 import http.client
 import io
 import json
@@ -48,6 +49,13 @@ UNKNOWN_CRITERIA = '選項不適用或沒有判斷依據'
 SHOP_UNKNOWN_CRITERIA = '證據不足或沒有合適選項'
 JEV_STAGE_RE = re.compile(r'[2-9]-[1-9]')
 JEV_TREND_RE = re.compile(r'(?:flat|(?:hp|gold|lvl)[+-][0-9]{1,4}(?:,(?:hp|gold|lvl)[+-][0-9]{1,4}){0,2})')
+_SHOP_REVIEW_SOURCE = object()
+_ASSET_LOCK = threading.Lock()
+_AUTHORIZED_ASSET_DIGESTS = set()
+_AUTHORIZED_ASSET_ORDER = []
+_ASSET_LIMIT = 64
+JEV_STATE_REQUIRED = frozenset({'game', 'season', 'stage', 'goal'})
+JEV_MEMORY_MAX_ITEMS = 4
 
 
 class JevProxyConfigError(ValueError):
@@ -158,32 +166,48 @@ def _validate_json_tree(value, depth=0):
 
 @functools.lru_cache(maxsize=4)
 def _build_trusted_vocab(pointer_mtime_ns, pointer_size, tw_mode):
-    """Load (read-only) the local catalog vocabulary used for strict outbound value checks."""
+    """Load (read-only) the local catalog vocabulary used for strict outbound checks."""
     from .data import DataStore
     cat = DataStore().load()
     vocab = {
+        'season': getattr(cat, 'season', None),
         'champions': set(), 'items': set(), 'traits': set(), 'augments': set(),
+        'champion_canonical': {}, 'item_canonical': {}, 'trait_canonical': {},
         'augment_ids': set(), 'augment_texts': set(), 'comp_ids': set(),
     }
+    camel = {'champions': 'champion_canonical', 'items': 'item_canonical',
+             'traits': 'trait_canonical'}
     for kind in ('champions', 'items', 'traits', 'augments'):
         entries = (getattr(cat, 'entities', None) or {}).get(kind) or {}
-        for uid in entries:
+        for uid, entry in entries.items():
             display = cat.display_name(uid)
             plain = cat.name(uid)
             if type(display) is str and display:
                 vocab[kind].add(display)
             if type(plain) is str and plain:
                 vocab[kind].add(plain)
-        if kind == 'augments':
-            vocab['augment_ids'].update(uid for uid in entries if type(uid) is str)
-            for uid, entry in entries.items():
+            if kind in camel:
+                mapping = vocab[camel[kind]]
+                canonical = display if type(display) is str and display else (
+                    plain if type(plain) is str and plain else None)
+                if canonical:
+                    if type(display) is str and display:
+                        mapping[display] = canonical
+                    if type(plain) is str and plain:
+                        mapping[plain] = canonical
+            if kind == 'augments':
+                vocab['augment_ids'].add(uid)
                 desc = (cat.tw_descriptions or {}).get(uid) or (entry or {}).get('description', '')
                 desc = desc if type(desc) is str else ''
                 display = cat.display_name(uid)
                 if type(display) is str and display:
                     vocab['augment_texts'].add(display + ' ' + re.sub(r'<[^>]*>|\s+', '', desc)[:180])
     vocab['comp_ids'].update(_trusted_comp_ids(cat))
-    return {key: frozenset(value) for key, value in vocab.items()}
+    return vocab
+
+
+def _vocab_map(vocab, key):
+    return vocab[key]
 
 
 def _catalog_vocab():
@@ -201,196 +225,302 @@ def _require(condition, message):
         raise ValueError(message)
 
 
-def _valid_name_list(value, allowed, *, allow_empty=True):
-    if type(value) is not list:
-        return False
-    if not allow_empty and not value:
-        return False
-    return all(type(item) is str and item in allowed for item in value)
+def _canonical_name(vocab, kind, value):
+    mapping = _vocab_map(vocab, kind + '_canonical') if kind in ('champion', 'item', 'trait') else {}
+    if type(value) is not str:
+        return None
+    if kind == 'champion':
+        return mapping.get(value)
+    if kind == 'item':
+        return mapping.get(value)
+    if kind == 'trait':
+        return mapping.get(value)
+    return value if value in vocab[kind] else None
 
 
-def _valid_team_text(text, vocab):
-    if type(text) is not str or not text.startswith('[') or len(text) > 400:
-        return False
-    close = text.find(']')
-    if close < 0:
-        return False
-    inner = text[1:close]
+def _canonical_list(vocab, kind, values, *, allow_empty=True, max_items=None):
+    _require(type(values) is list, 'Expected list for ' + kind)
+    _require(allow_empty or bool(values), 'Empty list not allowed for ' + kind)
+    if max_items is not None:
+        _require(len(values) <= max_items, 'List too long for ' + kind)
+    out = []
+    for value in values:
+        canon = _canonical_name(vocab, kind, value)
+        _require(canon is not None, 'Unknown ' + kind + ' value')
+        out.append(canon)
+    return out
+
+
+def _normalize_team_text(text, vocab):
+    if type(text) is not str or len(text) > 400:
+        return None
+    match = re.fullmatch(
+        r'\[([^\]\[]*)\](?:，節奏 ([^，%\[\]\s]{1,16}))?'
+        r'(?:，本機適配 ([0-9]{1,3})%)?(?:，上次統計已有 \[([^\]\[]*)\])?\Z', text)
+    if not match:
+        return None
+    inner, pace, fit, overlap = match.groups()
     if inner:
         parts = inner.split(', ')
-        if not parts or any(part not in vocab['champions'] for part in parts):
-            return False
-    rest = text[close + 1:]
-    if rest.startswith('，節奏 '):
-        tail = rest[len('，節奏 '):]
-        for marker in ('，本機適配 ', '，上次統計已有 '):
-            if marker in tail:
-                pace, tail = tail.split(marker, 1)
-                rest = marker + tail
-                break
+        if not parts or any(not part for part in parts):
+            return None
+        names = [_canonical_name(vocab, 'champion', part) for part in parts]
+        if any(name is None for name in names):
+            return None
+    else:
+        names = []
+    if pace is not None and pace not in JEV_PACE_VALUES:
+        return None
+    fit_value = None
+    if fit is not None:
+        fit_value = int(fit)
+        if not 0 <= fit_value <= 100:
+            return None
+    overlap_names = None
+    if overlap is not None:
+        if overlap:
+            parts = overlap.split(', ')
+            if any(not part for part in parts):
+                return None
+            overlap_names = [_canonical_name(vocab, 'champion', part) for part in parts]
+            if any(name is None for name in overlap_names):
+                return None
         else:
-            pace, rest = tail, ''
-        if pace not in JEV_PACE_VALUES:
-            return False
-    if rest.startswith('，本機適配 '):
-        tail = rest[len('，本機適配 '):]
-        if '，上次統計已有 ' in tail:
-            fit, tail = tail.split('，上次統計已有 ', 1)
-            rest = '，上次統計已有 ' + tail
-        else:
-            fit, rest = tail, ''
-        if not fit.endswith('%') or not fit[:-1].isdigit() or not 0 <= int(fit[:-1]) <= 100:
-            return False
-    if rest.startswith('，上次統計已有 '):
-        tail = rest[len('，上次統計已有 '):]
-        if not (tail.startswith('[') and tail.endswith(']')) or len(tail) > 160:
-            return False
-        try:
-            import ast
-            parsed = ast.literal_eval(tail)
-        except (ValueError, SyntaxError):
-            return False
-        if type(parsed) is not list or any(type(x) is not str or x not in vocab['champions'] for x in parsed):
-            return False
-        rest = ''
-    return rest == ''
+            overlap_names = []
+    out = '[' + ', '.join(names) + ']'
+    if pace is not None:
+        out += '，節奏 ' + pace
+    if fit_value is not None:
+        out += '，本機適配 ' + str(fit_value) + '%'
+    if overlap_names is not None:
+        out += '，上次統計已有 [' + ', '.join(overlap_names) + ']'
+    return out
 
 
-def _valid_craft_text(text, vocab):
+def _normalize_craft_text(text, vocab):
     if type(text) is not str or len(text) > 400:
-        return False
+        return None
     if text == '等待核心裝備':
-        return True
+        return text
     if '，預定給 ' in text:
         left, right = text.split('，預定給 ', 1)
     else:
         left, right = text, None
     if ' 合成 ' not in left:
-        return False
-    recipe_part, title = left.split(' 合成 ', 1)
-    if title not in vocab['items']:
-        return False
-    if recipe_part.strip():
+        return None
+    recipe_part, title_part = left.split(' 合成 ', 1)
+    title = _canonical_name(vocab, 'item', title_part)
+    if title is None:
+        return None
+    recipe_names = []
+    if recipe_part != '':
         parts = recipe_part.split(' + ')
-        if not parts or any(part not in vocab['items'] for part in parts):
-            return False
+        if not parts or any(not part for part in parts):
+            return None
+        for part in parts:
+            name = _canonical_name(vocab, 'item', part)
+            if name is None:
+                return None
+            recipe_names.append(name)
+    role = carrier = None
     if right is not None:
-        tokens = right.split()
-        if not tokens or len(tokens) > 2:
-            return False
+        tokens = right.split(' ')
+        if not tokens or any(not token for token in tokens) or len(tokens) > 2:
+            return None
         if len(tokens) == 1:
-            if tokens[0] not in JEV_ROLE_VALUES and tokens[0] not in vocab['champions']:
-                return False
+            if tokens[0] in JEV_ROLE_VALUES:
+                role = tokens[0]
+            else:
+                carrier = _canonical_name(vocab, 'champion', tokens[0])
+                if carrier is None:
+                    return None
         else:
-            if tokens[0] not in JEV_ROLE_VALUES or tokens[1] not in vocab['champions']:
-                return False
-    return True
+            if tokens[0] not in JEV_ROLE_VALUES:
+                return None
+            carrier = _canonical_name(vocab, 'champion', tokens[1])
+            if carrier is None:
+                return None
+            role = tokens[0]
+    out = ' + '.join(recipe_names) + ' 合成 ' + title
+    if role is not None or carrier is not None:
+        suffix = '，預定給 '
+        if role is not None and carrier is not None:
+            suffix += role + ' ' + carrier
+        elif role is not None:
+            suffix += role
+        else:
+            suffix += carrier
+        out += suffix
+    return out
 
 
-def _validate_memory_wire(memory, vocab):
-    _require(type(memory) is dict and set(memory) <= JEV_MEMORY_ALLOWLIST, 'Jev match_memory contains unexpected fields')
-    _require(any(key in memory for key in ('core_comp', 'augments', 'abandoned_comps', 'recent')),
-             'Jev match_memory has no allowlisted content')
-    if 'generation' in memory:
-        gen = memory['generation']
-        _require(type(gen) is int and 0 <= gen <= 10**9, 'Invalid match_memory generation')
+def _normalize_memory_wire(memory, vocab):
+    _require(type(memory) is dict and set(memory) <= JEV_MEMORY_ALLOWLIST,
+             'Jev match_memory contains unexpected fields')
+    _require('generation' in memory, 'match_memory missing required generation')
+    gen = memory.get('generation')
+    _require(type(gen) is int and 0 <= gen <= 10**9, 'Invalid match_memory generation')
+    out = {'generation': gen}
     if 'core_comp' in memory:
         core = memory['core_comp']
         _require(type(core) is str and JEV_COMP_ID_RE.fullmatch(core) and core in vocab['comp_ids'],
                  'Invalid match_memory core_comp')
+        out['core_comp'] = core
     if 'augments' in memory:
         augs = memory['augments']
-        _require(type(augs) is list and augs, 'Invalid match_memory augments')
+        _require(type(augs) is list and 0 < len(augs) <= 4, 'Invalid match_memory augments')
+        clean = []
         for aid in augs:
             _require(type(aid) is str and JEV_AUGMENT_ID_RE.fullmatch(aid) and aid in vocab['augment_ids'],
                      'Invalid match_memory augment id')
+            if aid not in clean:
+                clean.append(aid)
+        out['augments'] = clean
     if 'abandoned_comps' in memory:
         rows = memory['abandoned_comps']
-        _require(type(rows) is list and rows, 'Invalid match_memory abandoned_comps')
+        _require(type(rows) is list and 0 < len(rows) <= 3, 'Invalid match_memory abandoned_comps')
+        clean = []
         for row in rows:
             _require(type(row) is dict and set(row) == {'comp', 'reason'}, 'Invalid abandoned comp entry')
             comp, reason = row['comp'], row['reason']
             _require(type(comp) is str and JEV_COMP_ID_RE.fullmatch(comp) and comp in vocab['comp_ids'],
                      'Invalid abandoned comp id')
             _require(type(reason) is str and reason in ABANDON_REASONS, 'Invalid abandoned comp reason')
+            entry = {'comp': comp, 'reason': reason}
+            if entry not in clean:
+                clean.append(entry)
+        out['abandoned_comps'] = clean
     if 'recent' in memory:
         rows = memory['recent']
-        _require(type(rows) is list and rows, 'Invalid match_memory recent')
+        _require(type(rows) is list and 0 < len(rows) <= 4, 'Invalid match_memory recent')
+        clean = []
         for row in rows:
             _require(type(row) is dict and set(row) <= JEV_MEMORY_RECENT_ALLOWLIST and 'stage' in row,
                      'Invalid recent snapshot entry')
-            _require(type(row['stage']) is str and JEV_STAGE_RE.fullmatch(row['stage']),
+            stage = row['stage']
+            _require(type(stage) is str and JEV_STAGE_RE.fullmatch(stage),
                      'Invalid recent snapshot stage')
+            entry = {'stage': stage}
             for key, low, high in (('hp', 0, 9999), ('gold', 0, 9999), ('level', 0, 99), ('streak', -20, 20)):
                 if key in row:
-                    _require(type(row[key]) is int and low <= row[key] <= high,
+                    value = row[key]
+                    _require(type(value) is int and not isinstance(value, bool) and low <= value <= high,
                              'Invalid recent snapshot value: ' + key)
+                    entry[key] = value
             if 'trend' in row:
-                _require(type(row['trend']) is str and len(row['trend']) <= 48
-                         and JEV_TREND_RE.fullmatch(row['trend']), 'Invalid recent snapshot trend')
+                trend = row['trend']
+                _require(type(trend) is str and len(trend) <= 48 and JEV_TREND_RE.fullmatch(trend),
+                         'Invalid recent snapshot trend')
+                entry['trend'] = trend
+            if entry not in clean:
+                clean.append(entry)
+        out['recent'] = clean
+    _require(any(key in out for key in ('core_comp', 'augments', 'abandoned_comps', 'recent')),
+             'Jev match_memory has no content fields')
+    _require(len(json.dumps(out, ensure_ascii=False)) <= JEV_MEMORY_MAX_CHARS,
+             'match_memory exceeds 480 char limit')
+    return out
 
 
-def _validate_state_wire(state, vocab):
-    _require(type(state) is dict and set(state) <= JEV_STATE_ALLOWLIST, 'Jev state contains unexpected fields')
+def _normalize_state_wire(state, vocab):
+    _require(type(state) is dict and set(state) <= JEV_STATE_ALLOWLIST,
+             'Jev state contains unexpected fields')
+    _require(JEV_STATE_REQUIRED <= set(state), 'state missing required fields')
+    out = {}
     goal_values = set(_GOAL_TEXT.values())
-    if 'game' in state:
-        _require(state['game'] == '聯盟戰棋', 'Invalid state game')
-    if 'season' in state:
-        _require(type(state['season']) is int and not isinstance(state['season'], bool) and state['season'] > 0,
-                 'Invalid state season')
-    if 'stage' in state:
-        _require(type(state['stage']) is str and JEV_STAGE_RE.fullmatch(state['stage']), 'Invalid state stage')
-    if 'goal' in state:
-        _require(type(state['goal']) is str and state['goal'] in goal_values, 'Invalid state goal')
-    for key in ('level', 'gold', 'xp_to_next_level'):
-        if key in state:
-            val = state[key]
-            _require(type(val) is int and not isinstance(val, bool) and 0 <= val <= 9999,
-                     'Invalid numeric state field: ' + key)
+    game = state['game']
+    _require(game == '聯盟戰棋', 'Invalid state game')
+    out['game'] = game
+    season = state['season']
+    _require(type(season) is int and not isinstance(season, bool) and season > 0,
+             'Invalid state season')
+    _require(season == vocab.get('season'), 'Unexpected state season')
+    out['season'] = season
+    stage = state['stage']
+    _require(type(stage) is str and JEV_STAGE_RE.fullmatch(stage), 'Invalid state stage')
+    out['stage'] = stage
+    goal = state['goal']
+    _require(type(goal) is str and goal in goal_values, 'Invalid state goal')
+    out['goal'] = goal
+    if 'level' in state:
+        level = state['level']
+        _require(type(level) is int and not isinstance(level, bool) and 0 <= level <= 9999,
+                 'Invalid numeric state field: level')
+        out['level'] = level
+    if 'gold' in state:
+        gold = state['gold']
+        _require(type(gold) is int and not isinstance(gold, bool) and 0 <= gold <= 9999,
+                 'Invalid numeric state field: gold')
+        out['gold'] = gold
+    if 'xp_to_next_level' in state:
+        val = state['xp_to_next_level']
+        _require(type(val) is int and not isinstance(val, bool) and 0 <= val <= 9999,
+                 'Invalid numeric state field: xp_to_next_level')
+        out['xp_to_next_level'] = val
     if 'roster_cached' in state:
         _require(type(state['roster_cached']) is bool, 'Invalid roster_cached')
-    for key, kind, allow_empty in (
-            ('last_combat_roster', 'champions', True), ('traits', 'traits', True),
-            ('equipped', 'items', True), ('inventory', 'items', True),
-            ('augments', 'augment_texts', True), ('locked_team', 'champions', False),
-            ('target_overlap', 'champions', True)):
+        out['roster_cached'] = state['roster_cached']
+    for key, kind, allow_empty, max_items in (
+            ('last_combat_roster', 'champion', True, 12), ('traits', 'trait', True, 12),
+            ('equipped', 'item', True, 16), ('inventory', 'item', True, 16),
+            ('locked_team', 'champion', False, 12), ('target_overlap', 'champion', True, 12)):
         if key in state:
-            _require(_valid_name_list(state[key], vocab[kind], allow_empty=allow_empty),
-                     'Invalid state list field: ' + key)
+            out[key] = _canonical_list(vocab, kind, state[key], allow_empty=allow_empty,
+                                       max_items=max_items)
+    if 'augments' in state:
+        values = state['augments']
+        _require(type(values) is list and len(values) <= 8, 'Invalid state list field: augments')
+        clean = []
+        for value in values:
+            _require(type(value) is str and value in vocab['augment_texts'],
+                     'Invalid state list field: augments')
+            clean.append(value)
+        out['augments'] = clean
     if 'last_known_stars' in state:
         stars = state['last_known_stars']
         _require(type(stars) is dict and stars, 'Invalid last_known_stars')
+        clean = {}
         for name, count in stars.items():
-            _require(type(name) is str and name in vocab['champions']
-                     and type(count) is int and 1 <= count <= 4, 'Invalid last_known_stars entry')
+            canon = _canonical_name(vocab, 'champion', name)
+            _require(canon is not None and type(count) is int and not isinstance(count, bool)
+                     and 1 <= count <= 4, 'Invalid last_known_stars entry')
+            clean[canon] = count
+        out['last_known_stars'] = clean
     if 'core_builds' in state:
         builds = state['core_builds']
-        _require(type(builds) is list and builds, 'Invalid core_builds')
+        _require(type(builds) is list and 0 < len(builds) <= 2, 'Invalid core_builds')
+        clean = []
         for row in builds:
             _require(type(row) is dict and set(row) == {'unit', 'items'}, 'Invalid core_builds entry')
-            _require(type(row['unit']) is str and row['unit'] in vocab['champions'], 'Invalid core_builds unit')
-            _require(_valid_name_list(row['items'], vocab['items'], allow_empty=False)
-                     and len(row['items']) <= 3, 'Invalid core_builds items')
+            unit = _canonical_name(vocab, 'champion', row['unit'])
+            _require(unit is not None, 'Invalid core_builds unit')
+            items = _canonical_list(vocab, 'item', row['items'], allow_empty=False, max_items=3)
+            entry = {'unit': unit, 'items': items}
+            if entry not in clean:
+                clean.append(entry)
+        out['core_builds'] = clean
     if 'local_plan' in state:
         local = state['local_plan']
         _require(type(local) is dict and local and set(local) <= {'pace', 'levels', 'roll', 'current'},
                  'Invalid local_plan')
-        stage = state.get('stage')
-        level = state.get('level')
-        gold = state.get('gold')
-        _require(type(stage) is str and JEV_STAGE_RE.fullmatch(stage)
-                 and type(level) is int and 0 <= level <= 99
-                 and type(gold) is int and 0 <= gold <= 9999, 'Invalid local_plan context')
         pace = local.get('pace')
-        _require(pace is None or (type(pace) is str and pace in JEV_PACE_VALUES), 'Invalid local_plan pace')
+        _require(pace is None or (type(pace) is str and pace in JEV_PACE_VALUES),
+                 'Invalid local_plan pace')
         expected = _safe_local_plan(None, stage, level, gold, pace or '')
-        for field, value in local.items():
-            _require(type(value) is str and field in expected and value == expected[field],
-                     'Invalid local_plan field: ' + field)
+        clean = {}
+        for field in ('pace', 'levels', 'roll', 'current'):
+            if field in local:
+                value = local[field]
+                _require(type(value) is str and field in expected and value == expected[field],
+                         'Invalid local_plan field: ' + field)
+                clean[field] = expected[field]
+        out['local_plan'] = clean
     if 'label' in state:
         _require(state['label'] == 'fe7132a9-label', 'Invalid state label')
+        out['label'] = 'fe7132a9-label'
     if 'match_memory' in state:
-        _validate_memory_wire(state['match_memory'], vocab)
+        out['match_memory'] = _normalize_memory_wire(state['match_memory'], vocab)
+    return out
 
 
 def _criteria_keys(value, *, prefix):
@@ -404,96 +534,192 @@ def _criteria_keys(value, *, prefix):
     return sorted(keys, key=lambda k: int(k[len(prefix):]))
 
 
-def _validate_questions_wire(questions, state, vocab):
+def _normalize_shop_question(question, vocab):
+    _require(type(question) is dict and set(question) == {'type', 'instructions', 'criteria', 'options'},
+             'Invalid Jev shop question shape')
+    _require(question.get('type') == 'choice', 'Invalid Jev question shape')
+    _require(question.get('instructions') == JEV_PROMPTS['shop'], 'Invalid Jev question instructions')
+    options = question.get('options')
+    _require(type(options) is dict and 0 < len(options) <= 8, 'Invalid Jev shop options')
+    opt_keys = list(options)
+    _require(all(type(k) is str and re.fullmatch(r'u[0-9]{1,2}', k) for k in opt_keys),
+             'Invalid shop option keys')
+    _require(sorted(opt_keys, key=lambda k: int(k[1:])) == [f'u{i}' for i in range(len(opt_keys))],
+             'Non-contiguous shop options')
+    canonical_options = {}
+    for key in sorted(opt_keys, key=lambda k: int(k[1:])):
+        canon = _canonical_name(vocab, 'champion', options[key])
+        _require(canon is not None, 'Invalid shop option value')
+        canonical_options[key] = canon
+    criteria = question.get('criteria')
+    _require(type(criteria) is dict and set(criteria) == set(canonical_options) | {'unknown'},
+             'Invalid Jev shop criteria')
+    _require(criteria.get('unknown') == SHOP_UNKNOWN_CRITERIA, 'Invalid Jev unknown criteria')
+    for key, value in canonical_options.items():
+        criteria_canon = _canonical_name(vocab, 'champion', criteria.get(key))
+        _require(criteria_canon == value, 'Shop criteria mismatch')
+    canonical_criteria = dict(canonical_options)
+    canonical_criteria['unknown'] = SHOP_UNKNOWN_CRITERIA
+    return {'type': 'choice', 'instructions': JEV_PROMPTS['shop'],
+            'criteria': canonical_criteria, 'options': canonical_options}
+
+
+def _normalize_questions_wire(questions, state, vocab):
     _require(type(questions) is dict and questions, 'Jev questions must be a non-empty dict')
     _require(set(questions) <= set(JEV_PROMPTS), 'Jev question contains unexpected key')
+    out = {}
     for key, question in questions.items():
         _require(type(key) is str and type(question) is dict, 'Invalid Jev question')
-        _require(set(question) <= {'type', 'instructions', 'criteria', 'options'}, 'Jev question unexpected fields')
+        if key == 'shop':
+            out[key] = _normalize_shop_question(question, vocab)
+            continue
+        _require(set(question) <= {'type', 'instructions', 'criteria'}, 'Jev question unexpected fields')
+        _require({'type', 'instructions', 'criteria'} <= set(question), 'Jev question missing fields')
         _require(question.get('type') == 'choice', 'Invalid Jev question shape')
         _require(question.get('instructions') == JEV_PROMPTS[key], 'Invalid Jev question instructions')
         criteria = question.get('criteria')
-        if key == 'shop':
-            options = question.get('options')
-            _require(type(options) is dict and options, 'Invalid Jev shop options')
-            opt_keys = list(options)
-            _require(all(type(k) is str and re.fullmatch(r'u[0-9]{1,2}', k) for k in opt_keys),
-                     'Invalid shop option keys')
-            _require(sorted(opt_keys, key=lambda k: int(k[1:])) == [f'u{i}' for i in range(len(opt_keys))],
-                     'Non-contiguous shop options')
-            _require(all(type(v) is str and v in vocab['champions'] for v in options.values()),
-                     'Invalid shop option value')
-            _require(type(criteria) is dict and set(criteria) == set(options) | {'unknown'},
-                     'Invalid Jev shop criteria')
-            _require(criteria.get('unknown') == SHOP_UNKNOWN_CRITERIA, 'Invalid Jev unknown criteria')
-            _require(all(criteria[k] == options[k] for k in options), 'Shop criteria mismatch')
-            continue
-        _require('options' not in question, 'Unexpected question options')
         ordered = _criteria_keys(criteria, prefix='c')
         values = [criteria[k] for k in ordered]
         _require(all(type(v) is str and v for v in values), 'Invalid criteria values')
+        canonical_values = []
         if key == 'tempo':
             level = state.get('level')
             gold = state.get('gold')
             _require(type(level) is int and type(gold) is int, 'Tempo question missing state')
             actions = tempo_options({'level': level, 'gold': gold,
                                      'xp_to_next_level': state.get('xp_to_next_level')})
-            _require(values == [desc for _, desc in actions], 'Invalid tempo criteria template')
+            expected = [desc for _, desc in actions]
+            _require(len(values) >= 2 and values == expected, 'Invalid tempo criteria template')
+            canonical_values = expected
         elif key == 'augment':
-            _require(all(v in vocab['augment_texts'] for v in values), 'Invalid augment criteria value')
+            _require(len(values) == 3, 'Invalid augment criteria count')
+            for value in values:
+                _require(value in vocab['augment_texts'], 'Invalid augment criteria value')
+                canonical_values.append(value)
         elif key == 'team':
-            _require(all(_valid_team_text(v, vocab) for v in values), 'Invalid team criteria value')
+            _require(2 <= len(values) <= 3, 'Invalid team criteria count')
+            for value in values:
+                canon = _normalize_team_text(value, vocab)
+                _require(canon is not None, 'Invalid team criteria value')
+                canonical_values.append(canon)
         elif key == 'craft':
-            _require(all(_valid_craft_text(v, vocab) for v in values), 'Invalid craft criteria value')
+            _require(2 <= len(values) <= 5, 'Invalid craft criteria count')
+            for value in values:
+                canon = _normalize_craft_text(value, vocab)
+                _require(canon is not None, 'Invalid craft criteria value')
+                canonical_values.append(canon)
+        canonical_criteria = {f'c{i}': value for i, value in enumerate(canonical_values)}
+        canonical_criteria['unknown'] = UNKNOWN_CRITERIA
+        out[key] = {'type': 'choice', 'instructions': JEV_PROMPTS[key], 'criteria': canonical_criteria}
+    return out
 
 
-def _validate_wire_body(body):
-    """Fail closed before networking if the outbound payload is not strictly allowlisted JSON."""
-    if type(body) is not dict:
-        raise ValueError('Jev request body must be a dict')
-    if not body:
-        return
-    if not set(body) <= {'model', 'state', 'questions', 'assets'}:
-        raise ValueError('Jev request body contains unexpected top-level fields')
-    if 'model' in body and body.get('model') != 'jev-latest':
-        raise ValueError('Unexpected Jev model')
-    _validate_json_tree({k: v for k, v in body.items() if k != 'assets'})
-    vocab = None
-    state = None
-    if 'state' in body:
-        state = body.get('state')
-        _require(type(state) is dict, 'Jev state must be a dict')
-        vocab = _catalog_vocab()
-        _validate_state_wire(state, vocab)
-    if 'questions' in body:
-        if vocab is None:
-            vocab = _catalog_vocab()
-        if state is None:
-            state = {}
-        _validate_questions_wire(body.get('questions'), state, vocab)
+def _normalize_asset_data(data):
+    _require(type(data) is str and re.fullmatch(r'[A-Za-z0-9+/=]{1,200000}', data),
+             'Invalid Jev asset data')
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except Exception as exc:
+        raise ValueError('Invalid Jev asset base64') from exc
+    _require(raw.startswith(b'\x89PNG\r\n\x1a\n'), 'Invalid Jev asset payload')
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            _require(image.format == 'PNG', 'Invalid Jev asset type')
+            image.verify()
+        with Image.open(io.BytesIO(raw)) as image:
+            _require(image.format == 'PNG', 'Invalid Jev asset type')
+            width, height = image.size
+            _require(0 < width <= 1024 and 0 < height <= 256 and width * height <= 262144,
+                     'Invalid Jev asset dimensions')
+            clean = image.convert('RGB')
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError('Invalid Jev asset image') from exc
+    # Re-encode from decoded pixels only: strips trailing payloads and metadata.
+    buffer = io.BytesIO()
+    clean.save(buffer, format='PNG')
+    png = buffer.getvalue()
+    digest = hashlib.sha256(png).hexdigest()
+    return base64.b64encode(png).decode('ascii'), digest
+
+
+def _asset_authorized(digest):
+    with _ASSET_LOCK:
+        return digest in _AUTHORIZED_ASSET_DIGESTS
+
+
+def _authorize_asset_digest(digest):
+    with _ASSET_LOCK:
+        if digest in _AUTHORIZED_ASSET_DIGESTS:
+            return
+        _AUTHORIZED_ASSET_DIGESTS.add(digest)
+        _AUTHORIZED_ASSET_ORDER.append(digest)
+        while len(_AUTHORIZED_ASSET_ORDER) > _ASSET_LIMIT:
+            old = _AUTHORIZED_ASSET_ORDER.pop(0)
+            _AUTHORIZED_ASSET_DIGESTS.discard(old)
+
+
+def _normalize_wire_body(body, *, vision_authorized=False):
+    """Validate AND reconstruct a fresh canonical payload from verified values only."""
+    _require(type(body) is dict, 'Jev request body must be a dict')
+    trusted_review = body.get('_review_source') is _SHOP_REVIEW_SOURCE
+    allowed_top = {'model', 'state', 'questions', 'assets'}
+    extras = set(body) - allowed_top
+    if extras:
+        _require(trusted_review and extras == {'_review_source'},
+                 'Jev request body contains unexpected top-level fields')
+    _require({'model', 'state', 'questions'} <= set(body), 'Jev request body missing required fields')
+    _require(set(body) <= allowed_top | ({'_review_source'} if trusted_review else set()),
+             'Jev request body contains unexpected top-level fields')
+    _require(body.get('model') == 'jev-latest', 'Unexpected Jev model')
+    vocab = _catalog_vocab()
+    state = _normalize_state_wire(body.get('state'), vocab)
+    questions = _normalize_questions_wire(body.get('questions'), state, vocab)
+    if set(questions) - {'augment', 'shop'}:
+        _require(type(state.get('level')) is int and type(state.get('gold')) is int,
+                 'state missing required level/gold')
+    out = {'model': 'jev-latest', 'state': state, 'questions': questions}
     if 'assets' in body:
+        _require(vision_authorized, 'Jev assets require vision authorization')
         assets = body.get('assets')
-        _require(type(assets) is dict and assets, 'Invalid Jev assets')
-        for ref, asset in assets.items():
-            _require(type(ref) is str and ref == 'fe7132a9-label', 'Invalid Jev asset ref')
-            _require(type(asset) is dict and set(asset) <= {'type', 'format', 'data_base64'},
-                     'Jev asset contains unexpected fields')
-            _require(asset.get('type') == 'image' and asset.get('format') == 'png', 'Invalid Jev asset type')
-            data = asset.get('data_base64')
-            _require(type(data) is str and re.fullmatch(r'[A-Za-z0-9+/=]{1,200000}', data),
-                     'Invalid Jev asset data')
-            try:
-                raw = base64.b64decode(data, validate=True)
-            except Exception as exc:
-                raise ValueError('Invalid Jev asset base64') from exc
-            _require(raw.startswith(b'\x89PNG\r\n\x1a\n'), 'Invalid Jev asset payload')
+        _require(type(assets) is dict and set(assets) == {'fe7132a9-label'}, 'Invalid Jev assets')
+        _require(state.get('label') == 'fe7132a9-label', 'Jev assets require matching state label')
+        _require('shop' in questions, 'Jev assets require matching shop question')
+        asset = assets['fe7132a9-label']
+        _require(type(asset) is dict and set(asset) == {'type', 'format', 'data_base64'},
+                 'Jev asset contains unexpected fields')
+        _require(asset.get('type') == 'image' and asset.get('format') == 'png', 'Invalid Jev asset type')
+        canonical_b64, digest = _normalize_asset_data(asset.get('data_base64'))
+        if trusted_review:
+            _authorize_asset_digest(digest)
+        else:
+            _require(_asset_authorized(digest), 'Unauthorized Jev asset')
+        out['assets'] = {'fe7132a9-label': {'type': 'image', 'format': 'png',
+                                             'data_base64': canonical_b64}}
+    else:
+        _require('label' not in state, 'Invalid state label')
+        _require('shop' not in questions, 'Orphan shop question without assets')
+    return out
+
+
+def _validate_wire_body(body, *, vision_authorized=None):
+    if vision_authorized is None:
+        vision_authorized = os.getenv('TDE_JEV_VISION') == '1'
+    _normalize_wire_body(body, vision_authorized=vision_authorized)
+
+
+def prepare_outbound_body(body, *, vision_authorized=False):
+    """Validate before budget deduction and return the canonical payload to send."""
+    return _normalize_wire_body(body, vision_authorized=vision_authorized)
 
 
 def request(body):
-    _validate_wire_body(body)
+    canonical = _normalize_wire_body(body, vision_authorized=os.getenv('TDE_JEV_VISION') == '1')
     headers = {'Authorization': 'Bearer ' + os.environ['TYPESAFE_API_KEY'].strip(),
                'Content-Type': 'application/json'}
-    if body.get('assets'):
+    if canonical.get('assets'):
         headers['TypeSafe-Danger-Zone-Images'] = 'true'
     conn = _connection()
     uses_proxy = bool(getattr(conn, '_jev_uses_proxy', False))
@@ -502,7 +728,7 @@ def request(body):
             _establish_tunnel(conn)
             _wrap_target_tls(conn)
         # After tunnel + TLS are established, request/response timeouts are ordinary network errors.
-        conn.request('POST', '/v1/systemone', json.dumps(body, ensure_ascii=False).encode(), headers)
+        conn.request('POST', '/v1/systemone', json.dumps(canonical, ensure_ascii=False).encode(), headers)
         response = conn.getresponse()
         if response.status != 200:
             raise ConnectionError(response.status)
@@ -639,8 +865,10 @@ def sanitize_match_memory(raw, catalog=None):
 
 
 def choice(prompt, options):
+    clean = {key: value for key, value in options.items()}
     return {'type': 'choice', 'instructions': prompt + ' 資料不足請選 unknown。',
-            'criteria': {**options, 'unknown': '證據不足或沒有合適選項'}}
+            'criteria': {**clean, 'unknown': '證據不足或沒有合適選項'},
+            'options': clean}
 
 
 def experience(scan):
@@ -979,7 +1207,7 @@ def plan(scan, payload, cat, owned, goal, target, *, match_memory=None):
                     continue
                 title = ' / '.join(core[:2])
                 overlap = sorted(set(core) & set(state.get('last_combat_roster') or []))
-                evidence = f'，上次統計已有 {overlap}' if state.get('last_combat_roster') else ''
+                evidence = f'，上次統計已有 [{", ".join(overlap)}]' if state.get('last_combat_roster') else ''
                 meta = []
                 pace = row.get('pace_badge')
                 if type(pace) is str and pace in JEV_PACE_VALUES:
@@ -1083,25 +1311,33 @@ def shop_crop(frame, scan):
         y = round((.963 + cal['shop_dy']) * h)
         width, height = round(SHOP_NAME_W_H * scale * h), round(.031 * h)
         if .1*w < x < .9*w and .9*h < y < h and 0 < width < .2*w:
-            return (i, raw, tuple(units)), frame.crop((x, y, x + width, y + height))
+            crop = frame.crop((x, y, x + width, y + height))
+            crop.info = dict(crop.info)
+            crop.info['tde_shop_crop'] = True
+            return (i, raw, tuple(units)), crop
     return None
 
 
 def add_review(body, labels, review, cat):
+    """Attach a shop-label crop only when the image carries shop_crop provenance."""
     (slot, raw, _), image = review
+    if not isinstance(getattr(image, 'info', None), dict) or image.info.get('tde_shop_crop') is not True:
+        return False
     names = [cat.display_name(uid) for uid in cat.entities['champions']]
     names = sorted({s for s in names if set(s).intersection(raw)})[:8]
     if not names:
-        return
+        return False
     data = io.BytesIO()
     image.convert('RGB').save(data, format='PNG')
     ref = 'fe7132a9-label'
     body['assets'] = {ref: {'type': 'image', 'format': 'png',
                             'data_base64': base64.b64encode(data.getvalue()).decode('ascii')}}
+    body['_review_source'] = _SHOP_REVIEW_SOURCE
     body['state']['label'] = ref
     options = {f'u{i}': s for i, s in enumerate(names)}
     body['questions']['shop'] = choice('只依照 label 圖片辨識商店名稱，模糊或不符請選 unknown。', options)
     labels['shop'] = {k: f'推測第 {slot+1} 格 {v}' for k, v in options.items()}
+    return True
 
 
 class Advisor:
@@ -1316,6 +1552,11 @@ class Advisor:
         body, labels = job
         if review:
             add_review(body, labels, review, cat)
+        try:
+            canonical_body = prepare_outbound_body(body, vision_authorized=self.vision)
+        except ValueError as exc:
+            debug.record('jev.payload_rejected', reason=str(exc)[:160])
+            return ''
         token = (self.match, identity, now)
-        self._dispatch(token, body, labels, mode, stage, event, now, dedupe_key=dedupe_key)
+        self._dispatch(token, canonical_body, labels, mode, stage, event, now, dedupe_key=dedupe_key)
         return ''
