@@ -1790,6 +1790,169 @@ class MatchMemoryTests(unittest.TestCase):
                 win.close()
                 app.processEvents()
 
+    def test_empty_log_same_timestamp_replay_with_boundary_completes_switch_once(self):
+        from PySide6.QtWidgets import QApplication
+        from tft_assistant import capture
+        from tft_assistant.overlay_model import DEFAULT_OVERLAY_PREFS
+        from tft_assistant.qt_ui.app import QtApp
+        from tft_assistant.tw_session import SessionTracker
+
+        def marker(phase, minute=10):
+            return (f"[2026.12.23-17.{minute:02}.19:315][ 45]TFT: [Client] "
+                    f"TFTLobbySubsystem_123: Entering LobbyState[ETFTLobbyState::{phase}]\r\n").encode()
+
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        bodies = []
+        with tempfile.TemporaryDirectory(prefix="tde-empty-same-ts-") as td, \
+             patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV": "1",
+                                     "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct"}), \
+             patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False), \
+             patch("tft_assistant.qt_ui.app.load_overlay_prefs", return_value=dict(DEFAULT_OVERLAY_PREFS)), \
+             patch("tft_assistant.qt_ui.app.save_overlay_prefs"), \
+             patch.object(QtApp, "save_strategy"), \
+             patch.object(QtApp, "_ensure_visual_assets", lambda self, catalog: None), \
+             patch("tft_assistant.capture.is_foreground", return_value=True), \
+             patch.object(jev.http.client, "HTTPSConnection", self._network_factory(bodies)), \
+             patch.object(jev.debug, "record", lambda *a, **kw: None):
+            log = Path(td) / "TFT.log"
+            log.write_bytes(marker("Frontend", 5) + marker("InGame", 10))
+            tracker = SessionTracker(log)
+            win = QtApp(start_hotkeys=False, session=tracker)
+            try:
+                for name in ("_auto_timer", "_shop_timer", "_drain_timer", "_aug_cursor_timer", "_update_timer"):
+                    timer = getattr(win, name, None)
+                    if timer:
+                        timer.stop()
+                win.windows = [capture.Window(1, "TFT", 2560, 1369)]
+                win.window_picker.clear()
+                win.window_picker.addItem("TFT · 2560×1369")
+                win.window_picker.setCurrentIndex(0)
+                win.overlay_manual_show = True
+                champions = list(self.catalog.entities["champions"])
+                scan_a = {"stage": "4-2", "level": 8, "gold": 42,
+                          "roster_ids": [champions[0]], "equipped_items": [], "inventory_items": [],
+                          "traits": [], "recap_units": [], "shop_units": [None] * 5, "elapsed_ms": 80.0}
+                win.last_board_scan = scan_a
+                win.last_board_scan_time = time.monotonic()
+                win.jev.observe(scan_a, None)
+                win.update_overlay()
+                deadline = time.time() + 3
+                while win.jev.results.empty() and time.time() < deadline:
+                    time.sleep(0.01)
+                win.update_overlay()
+                self.assertEqual(len(bodies), 1)
+                self.assertEqual(win.jev.used, 1)
+                self.assertTrue((win.overlay._last_payload or {}).get("jev_tip"))
+                match_a, epoch_a = tracker.match, tracker.match_epoch
+                match_id_a = win.match_memory.match_id
+                # A empties its log -> uncertain + paused; response invalidated but A context kept.
+                log.write_bytes(b"")
+                QtApp._poll_session(win)
+                self.assertTrue(tracker.uncertain and tracker.paused)
+                self.assertEqual(tracker.match, match_a)
+                self.assertEqual(tracker.match_epoch, epoch_a)
+                self.assertEqual(win.match_memory.match_id, match_id_a)
+                self.assertTrue(win.match_memory.export()["snapshots"])
+                gen_uncertain = win.match_memory.generation
+                win.jev.used = 7
+                bodies_before = len(bodies)
+                # Only InGame(B, ts=30) arrives without a boundary: stay paused, zero send.
+                log.write_bytes(marker("InGame", 30))
+                QtApp._poll_session(win)
+                self.assertTrue(tracker.uncertain and tracker.paused)
+                self.assertEqual(tracker.match, match_a)
+                self.assertEqual(tracker.match_epoch, epoch_a)
+                self.assertEqual(win.jev.used, 7)
+                self.assertEqual(win.match_memory.match_id, match_id_a)
+                self.assertEqual(win.match_memory.generation, gen_uncertain)
+                win.update_overlay()
+                self.assertEqual(len(bodies), bodies_before)
+                self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                # Rotated log replays Frontend + same-timestamp InGame(B, ts=30).
+                rotated = Path(td) / "TFT.log.1"
+                rotated.write_bytes(marker("Frontend", 26) + marker("InGame", 30))
+                os.replace(rotated, log)
+                QtApp._poll_session(win)
+                self.assertFalse(tracker.uncertain or tracker.paused)
+                self.assertEqual(tracker.match, "2026.12.23-17.30.19:315")
+                self.assertNotEqual(tracker.match, match_a)
+                self.assertEqual(tracker.match_epoch, epoch_a + 1)
+                self.assertEqual(win.jev.used, 0)
+                gen_b = win.match_memory.generation
+                self.assertEqual(gen_b, gen_uncertain + 1)
+                self.assertNotEqual(win.match_memory.match_id, match_id_a)
+                self.assertEqual(win.match_memory.export()["snapshots"], [])
+                self.assertEqual(len(bodies), bodies_before)
+                # Repeated poll must not initialize B a second time.
+                QtApp._poll_session(win)
+                self.assertEqual(win.jev.used, 0)
+                self.assertEqual(win.match_memory.generation, gen_b)
+                self.assertEqual(tracker.match_epoch, epoch_a + 1)
+                # B sends with fresh memory generation and one fresh budget unit.
+                scan_b = {"stage": "5-1", "level": 8, "gold": 42,
+                          "roster_ids": [champions[2], champions[3]], "equipped_items": [],
+                          "inventory_items": [], "traits": [], "recap_units": [],
+                          "shop_units": [None] * 5, "elapsed_ms": 80.0}
+                win.jev.next_call = 0
+                win.jev.backoff = 0
+                win.jev.last_event = None
+                win.jev.last_scan = None
+                win.last_board_scan = scan_b
+                win.last_board_scan_time = time.monotonic()
+                win.jev.observe(scan_b, None)
+                win.overlay_manual_show = True
+                win.update_overlay()
+                deadline = time.time() + 3
+                while win.jev.results.empty() and time.time() < deadline:
+                    time.sleep(0.01)
+                win.update_overlay()
+                self.assertEqual(len(bodies), 2)
+                self.assertEqual(win.jev.used, 1)
+                self.assertEqual(bodies[-1]["state"]["match_memory"]["generation"], gen_b)
+                self.assertTrue((win.overlay._last_payload or {}).get("jev_tip"))
+            finally:
+                win.close()
+                app.processEvents()
+
+    def test_empty_log_recovery_buffer_slides_past_1024_markers(self):
+        from tft_assistant.tw_session import SessionTracker, _MAX_RECOVERY_MARKERS
+
+        def line(phase, stamp):
+            return (f"[{stamp}][ 45]TFT: [Client] TFTLobbySubsystem_123: "
+                    f"Entering LobbyState[ETFTLobbyState::{phase}]\r\n").encode()
+
+        with tempfile.TemporaryDirectory(prefix="tde-window-") as td:
+            log = Path(td) / "TFT.log"
+            log.write_bytes(line("Frontend", "2026.12.23-17.05.00:315")
+                            + line("InGame", "2026.12.23-17.10.00:315"))
+            tracker = SessionTracker(log)
+            tracker.poll()
+            old_match, old_epoch = tracker.match, tracker.match_epoch
+            self.assertTrue(old_match)
+            # Empty log -> uncertain with active match retained.
+            log.write_bytes(b"")
+            tracker.poll()
+            self.assertTrue(tracker.uncertain and tracker.paused)
+            # More than 1024 recovery markers arrive at once; only the newest tail fits.
+            chunks = []
+            for i in range(_MAX_RECOVERY_MARKERS + 50):
+                stamp = f"2026.12.23-18.{i // 60:02d}.{i % 60:02d}:315"
+                chunks.append(line("Frontend", stamp))
+            chunks.append(line("Frontend", "2026.12.23-19.00.00:315"))
+            chunks.append(line("InGame", "2026.12.23-19.01.00:315"))
+            log.write_bytes(b"".join(chunks))
+            tracker.poll()
+            self.assertFalse(tracker.uncertain or tracker.paused)
+            self.assertEqual(tracker.match, "2026.12.23-19.01.00:315")
+            self.assertNotEqual(tracker.match, old_match)
+            self.assertEqual(tracker.match_epoch, old_epoch + 1)
+            self.assertLessEqual(len(tracker._recovery_markers), _MAX_RECOVERY_MARKERS)
+            self.assertEqual(tracker._recovery_markers, [])
+            # Repeated poll keeps the single B epoch untouched.
+            tracker.poll()
+            self.assertEqual(tracker.match, "2026.12.23-19.01.00:315")
+            self.assertEqual(tracker.match_epoch, old_epoch + 1)
+
     def test_production_assets_and_tracked_runtime_snapshot_untouched(self):
         before_data = _snapshot_tree(DATA)
         before_assets = _snapshot_tree(DATA / "assets")

@@ -12,6 +12,7 @@ _TRANSITION = re.compile(
 _NON_GAME = {'EndOfGameInterstitial', 'EndOfGameSummary', 'Frontend', 'SoloMode', 'Matchmaking'}
 _MAX_SEEN_MARKERS = 512
 _MAX_SETTLED = 256
+_MAX_RECOVERY_MARKERS = 1024
 
 
 class SessionTracker:
@@ -89,67 +90,56 @@ class SessionTracker:
         return True
 
     def _resolve_empty_recovery(self):
-        """Resolve an empty-log uncertainty only with an unseen non-game boundary + InGame."""
-        markers = self._recovery_markers
-        last_boundary = -1
-        chosen = None
+        """Resolve empty-log uncertainty only with an explicit _NON_GAME boundary + InGame.
+
+        Selection and seen-bookkeeping are deliberately separated: a replayed InGame with
+        the same timestamp as an earlier buffer/seen entry must still be selectable, and
+        seen is only updated after the new-match switch has been confirmed.
+        """
+        markers = list(self._recovery_markers)
+        last_boundary = None
+        chosen_idx = None
+        chosen_stamp = None
         for idx, (stamp, phase) in enumerate(markers):
-            key = (stamp, phase)
-            if key in self._seen:
-                continue
-            if phase == 'InGame':
-                if last_boundary >= 0 and stamp not in self._settled:
-                    chosen = (idx, stamp)
-            else:
+            if phase in _NON_GAME:
+                # Only explicit non-game phases are trusted boundaries; unknown phases
+                # are ignored and never treated as a boundary.
                 last_boundary = idx
-        if chosen is None:
+                chosen_idx = None
+                chosen_stamp = None
+            elif (phase == 'InGame' and last_boundary is not None
+                  and stamp not in self._settled and stamp != self.match):
+                # Same stamp as the currently active match is its own history replay,
+                # not a new-match basis. A different unseen/settled-safe stamp is a
+                # valid new match even if its (stamp, phase) was already buffered/seen.
+                chosen_idx = idx
+                chosen_stamp = stamp
+        if chosen_idx is None:
             return False
-        chosen_idx, chosen_stamp = chosen
-        # Ensure no unseen non-game marker after the chosen start settles it as ended.
-        trailing_non_game = None
-        for stamp, phase in markers[chosen_idx + 1:]:
-            key = (stamp, phase)
-            if key in self._seen:
-                continue
-            if phase == 'InGame':
-                continue
-            trailing_non_game = (stamp, phase)
-        # Process new markers in order, but only initialize the single chosen match epoch.
         old_match = self.match
-        if old_match:
+        if old_match and old_match != chosen_stamp:
             self._mark_settled(old_match)
+        # Superseded unseen match starts in the buffer must not open budgets later.
         for idx, (stamp, phase) in enumerate(markers):
-            key = (stamp, phase)
-            if key in self._seen:
+            if idx == chosen_idx or phase != 'InGame':
                 continue
-            self._seen.add(key)
-            self._seen_order.append(key)
-            if phase != 'InGame':
-                if idx == chosen_idx:
-                    continue
-                continue
-            if idx != chosen_idx:
-                # Earlier unseen match starts inside the recovery buffer are superseded
-                # by the chosen trusted match and must not open budgets themselves.
-                if stamp != chosen_stamp:
-                    self._mark_settled(stamp)
-                continue
-            self.match = stamp
+            if stamp != chosen_stamp:
+                self._mark_settled(stamp)
+        confirmed = False
+        try:
+            self.match = chosen_stamp
             self.phase = 'InGame'
             self.match_epoch += 1
-        if trailing_non_game is not None:
-            self._mark_settled(chosen_stamp)
-            self.match = None
-            self.phase = trailing_non_game[1]
-        self._recovery_markers = []
-        self.uncertain = False
-        self._uncertain_empty = False
-        # Trim seen order bookkeeping.
-        while len(self._seen_order) > _MAX_SEEN_MARKERS:
-            old = self._seen_order.popleft()
-            if old in self._seen and old != (chosen_stamp, 'InGame'):
-                self._seen.discard(old)
-        return True
+            confirmed = True
+        finally:
+            if confirmed:
+                # Record the whole recovery buffer into seen only after the switch succeeded.
+                for stamp, phase in markers:
+                    self._remember((stamp, phase))
+                self._recovery_markers = []
+                self.uncertain = False
+                self._uncertain_empty = False
+        return confirmed
 
     def poll(self):
         try:
@@ -181,8 +171,11 @@ class SessionTracker:
                         continue
                     stamp, phase = (part.decode('ascii') for part in event.groups())
                     if recovering:
-                        if len(self._recovery_markers) < 1024:
-                            self._recovery_markers.append((stamp, phase))
+                        # Sliding window: retain the newest markers instead of dropping
+                        # new events once the buffer is full.
+                        if len(self._recovery_markers) >= _MAX_RECOVERY_MARKERS:
+                            del self._recovery_markers[0]
+                        self._recovery_markers.append((stamp, phase))
                         continue
                     if self._apply_marker(stamp, phase):
                         new_event = True
