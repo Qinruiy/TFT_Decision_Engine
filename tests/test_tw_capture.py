@@ -62,6 +62,19 @@ def test_apply_overlay_capture_visibility_checks_system_call_result(monkeypatch)
     assert widget.excluded_from_capture is True
 
 
+def _bind_capture_methods(dummy, app_module):
+    for name in (
+        "_capture_failures", "_widget_visible", "_hide_unprotected_overlay",
+        "_set_capture_protection_warning", "_record_capture_failure",
+        "_capture_failure_unresolved", "_capture_failure_hidden",
+        "_summarize_capture_protection_failures", "_refresh_capture_protection_summary",
+        "_refresh_capture_protection_after_overlay_update",
+    ):
+        method = getattr(app_module.QtApp, name)
+        setattr(dummy, name, lambda *args, _m=method, **kwargs: _m(dummy, *args, **kwargs))
+    return dummy
+
+
 def test_recording_mode_restore_failure_warns_and_hides_unprotected_window(monkeypatch):
     from types import SimpleNamespace
     from tft_assistant.qt_ui import app as app_module
@@ -77,6 +90,7 @@ def test_recording_mode_restore_failure_warns_and_hides_unprotected_window(monke
         _hide_unprotected_overlay=lambda widget: app_module.QtApp._hide_unprotected_overlay(dummy, widget),
         _capture_failures=lambda: app_module.QtApp._capture_failures(dummy),
     )
+    _bind_capture_methods(dummy, app_module)
     monkeypatch.setattr(app_module, "set_overlay_allow_capture", lambda value: value)
     monkeypatch.setattr(app_module.debug, "record", lambda *a, **kw: records.append((a, kw)))
     monkeypatch.setattr(app_module, "apply_overlay_capture_visibility",
@@ -105,6 +119,7 @@ def test_recording_mode_restore_success_reports_restored_without_hiding(monkeypa
         _hide_unprotected_overlay=lambda widget: app_module.QtApp._hide_unprotected_overlay(dummy, widget),
         _capture_failures=lambda: app_module.QtApp._capture_failures(dummy),
     )
+    _bind_capture_methods(dummy, app_module)
     monkeypatch.setattr(app_module, "set_overlay_allow_capture", lambda value: value)
     monkeypatch.setattr(app_module.debug, "record", lambda *a, **kw: None)
     monkeypatch.setattr(app_module, "apply_overlay_capture_visibility", lambda widget, allow: True)
@@ -229,6 +244,7 @@ def test_recording_mode_hide_failure_is_reported_not_swallowed(monkeypatch):
         _hide_unprotected_overlay=lambda widget: app_module.QtApp._hide_unprotected_overlay(dummy, widget),
         _capture_failures=lambda: app_module.QtApp._capture_failures(dummy),
     )
+    _bind_capture_methods(dummy, app_module)
     monkeypatch.setattr(app_module, "set_overlay_allow_capture", lambda value: value)
     monkeypatch.setattr(app_module.debug, "record", lambda *a, **kw: records.append((a, kw)))
     monkeypatch.setattr(app_module, "apply_overlay_capture_visibility",
@@ -268,6 +284,7 @@ class _OverlayStub:
     def __init__(self, detail=None, events=None):
         self.visible = False
         self.excluded_from_capture = False
+        self.fail_show = False
         self.detail_popup = detail
         self.user_calls = []
         self.events = events if events is not None else []
@@ -278,6 +295,10 @@ class _OverlayStub:
     def update_structured(self, payload, show, catalog=None):
         self.user_calls.append(("update_structured", show))
         self.events.append(("overlay.update_structured", show))
+        if show and self.fail_show:
+            self.visible = False
+            self.excluded_from_capture = False
+            return
         self.visible = bool(show)
         self.excluded_from_capture = bool(show)
 
@@ -322,11 +343,7 @@ def _app_stub(app_module, overlay, statuses, events=None):
         auto_board_scan_changed=lambda enabled: None,
         _build_board_overlay_payload=lambda: None,
     )
-    dummy._hide_unprotected_overlay = (
-        lambda widget: app_module.QtApp._hide_unprotected_overlay(dummy, widget))
-    dummy._capture_failures = lambda: app_module.QtApp._capture_failures(dummy)
-    dummy._set_capture_protection_warning = (
-        lambda message: app_module.QtApp._set_capture_protection_warning(dummy, message))
+    _bind_capture_methods(dummy, app_module)
     dummy.set_recording_mode = lambda enabled: app_module.QtApp.set_recording_mode(dummy, enabled)
     dummy.update_overlay = lambda: app_module.QtApp.update_overlay(dummy)
     return dummy
@@ -386,6 +403,60 @@ def test_main_restored_but_child_failed_keeps_warning_through_update_overlay(mon
     dummy.update_overlay()
     assert dummy._capture_protection_failures == {}
     assert dummy._capture_protection_warning == ""
+
+
+def test_emergency_warning_survives_main_reshow_and_only_clears_when_child_recovers(monkeypatch):
+    from tft_assistant.qt_ui import app as app_module
+
+    statuses, events = [], []
+    detail = _DetailStub(visible=True, stick_visible=True)
+    overlay = _OverlayStub(detail, events=events)
+    dummy = _app_stub(app_module, overlay, statuses, events=events)
+    dummy._build_board_overlay_payload = lambda: {"items": []}
+    dummy.recording_mode = True
+    monkeypatch.setattr(app_module, "set_overlay_allow_capture", lambda value: value)
+    monkeypatch.setattr(app_module.debug, "record", lambda *a, **kw: None)
+    monkeypatch.setattr(app_module, "apply_overlay_capture_visibility", lambda widget, allow: False)
+
+    def assert_emergency(stage):
+        warning = dummy._capture_protection_warning
+        assert "警告" in warning, stage
+        assert "隐藏未受保护窗口失败" in warning, stage
+        assert "详情弹窗" in warning and "窗口隐藏后仍可见" in warning, stage
+        assert "已隐藏未受保护的悬浮窗" not in warning, stage
+        assert statuses[-1] == warning, (stage, statuses[-1])
+        assert set(dummy._capture_protection_failures) == {"悬浮窗", "详情弹窗"}, stage
+
+    # Step 1: both windows fail protection; main is hidden successfully, child remains visible.
+    dummy.set_recording_mode(False)
+    assert overlay.visible is False
+    assert detail.visible is True
+    assert dummy._capture_protection_failures["悬浮窗"]["hidden"] is True
+    assert dummy._capture_protection_failures["详情弹窗"]["hidden"] is False
+    assert_emergency("two-window failure")
+
+    # Step 2: main re-show fails again -> must NOT overwrite the urgent child-visible warning.
+    overlay.fail_show = True
+    dummy.update_overlay()
+    assert overlay.visible is False
+    assert_emergency("main reshow failure")
+
+    # Step 3: only main recovers (protected and visible) -> emergency warning still preserved.
+    overlay.fail_show = False
+    dummy.update_overlay()
+    assert overlay.visible is True and overlay.excluded_from_capture is True
+    warning = dummy._capture_protection_warning
+    assert "隐藏未受保护窗口失败" in warning and "详情弹窗" in warning
+    assert "悬浮窗" not in warning
+    assert statuses[-1] == warning
+    assert set(dummy._capture_protection_failures) == {"详情弹窗"}
+
+    # Step 4: child finally recovers protection -> warning clears only now.
+    detail.excluded_from_capture = True
+    dummy.update_overlay()
+    assert dummy._capture_protection_failures == {}
+    assert dummy._capture_protection_warning == ""
+    assert "隐藏未受保护窗口失败" not in statuses[-1]
 
 
 def test_recording_mode_hide_without_exception_but_still_visible_is_failure(monkeypatch):
