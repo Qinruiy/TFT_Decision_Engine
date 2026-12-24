@@ -62,6 +62,135 @@ def test_apply_overlay_capture_visibility_checks_system_call_result(monkeypatch)
     assert widget.excluded_from_capture is True
 
 
+class _FakeWin32Fn:
+    def __init__(self, fn):
+        self._fn = fn
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args):
+        return self._fn(*args)
+
+
+class _LayeredWindowWin32:
+    """Emulates Windows: SetWindowDisplayAffinity fails (0/error 8) while WS_EX_LAYERED is set."""
+
+    def __init__(self, *, set_ok=True, query_value=None, keep_layered_restore=True):
+        self.exstyle = 0x00080088  # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+        self.owner = 0
+        self.affinity = 0
+        self.set_ok_flag = set_ok
+        self.query_value = query_value
+        self.calls = []
+        self.keep_layered_restore = keep_layered_restore
+        self.SetWindowDisplayAffinity = _FakeWin32Fn(self._set_affinity)
+        self.GetWindowDisplayAffinity = _FakeWin32Fn(self._get_affinity)
+        self.GetWindowLongPtrW = _FakeWin32Fn(self._get_long)
+        self.SetWindowLongPtrW = _FakeWin32Fn(self._set_long)
+
+    def _get_long(self, hwnd, index):
+        if index == -20:
+            return self.exstyle
+        if index == -8:
+            return self.owner
+        return 0
+
+    def _set_long(self, hwnd, index, value):
+        self.calls.append(("set_long", index, value))
+        if index == -20:
+            self.exstyle = value & 0xFFFFFFFF
+        elif index == -8:
+            self.owner = value
+        return 0
+
+    def _set_affinity(self, hwnd, affinity):
+        self.calls.append(("set_affinity", affinity, self.exstyle & 0x80000))
+        if not self.set_ok_flag:
+            return 0
+        if self.exstyle & 0x80000:
+            # Real Windows returns False with ERROR_NOT_ENOUGH_MEMORY (8) for layered windows.
+            return 0
+        self.affinity = int(affinity)
+        return 1
+
+    def _get_affinity(self, hwnd, ptr):
+        self.calls.append(("get_affinity",))
+        ptr._obj.value = self.affinity if self.query_value is None else self.query_value
+        return 1
+
+
+def test_layered_overlay_clears_ws_ex_layered_for_affinity_and_restores_it(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import theme
+
+    user = _LayeredWindowWin32()
+    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    widget = SimpleNamespace(winId=lambda: 777, excluded_from_capture=False)
+    assert theme.apply_overlay_capture_visibility(widget, False) is True
+    assert widget.excluded_from_capture is True
+    # Layered flag was cleared only for the affinity call and restored afterwards.
+    assert user.affinity == 0x11
+    assert user.exstyle & 0x80000
+    seq = [c[0] for c in user.calls]
+    assert seq.index("set_long") < seq.index("set_affinity") < len(seq) - 1
+    assert ("set_long", -20, 0x00080088) in user.calls
+    assert ("set_affinity", 0x11, 0) in user.calls
+    assert ("get_affinity",) in user.calls
+
+    # Recording mode on (WDA_NONE) and back off (exclude) both succeed on layered windows.
+    assert theme.apply_overlay_capture_visibility(widget, True) is True
+    assert widget.excluded_from_capture is False
+    assert user.affinity == 0
+    assert theme.apply_overlay_capture_visibility(widget, False) is True
+    assert widget.excluded_from_capture is True
+    assert user.affinity == 0x11
+    assert user.exstyle & 0x80000
+
+
+def test_layered_overlay_affinity_failure_or_query_mismatch_fails_closed(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import theme
+
+    # SetWindowDisplayAffinity returns False -> fail closed and restore WS_EX_LAYERED.
+    user = _LayeredWindowWin32(set_ok=False)
+    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    widget = SimpleNamespace(winId=lambda: 778, excluded_from_capture=True)
+    assert theme.apply_overlay_capture_visibility(widget, False) is False
+    assert widget.excluded_from_capture is False
+    assert user.exstyle & 0x80000
+
+    # Set succeeds but GetWindowDisplayAffinity query does not match -> fail closed.
+    mismatch = _LayeredWindowWin32(query_value=0)
+    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=mismatch), raising=False)
+    widget.excluded_from_capture = True
+    assert theme.apply_overlay_capture_visibility(widget, False) is False
+    assert widget.excluded_from_capture is False
+    assert mismatch.exstyle & 0x80000
+
+    # configure_overlay_win32 also fails closed and keeps the layered style intact.
+    fail_user = _LayeredWindowWin32(set_ok=False)
+    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=fail_user), raising=False)
+    frame = SimpleNamespace(winId=lambda: 779)
+    hwnd, excluded = theme.configure_overlay_win32(frame)
+    assert hwnd == 779 and excluded is False
+    assert fail_user.exstyle & 0x80000
+
+
+def test_configure_overlay_win32_succeeds_on_layered_window(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import theme
+
+    user = _LayeredWindowWin32()
+    monkeypatch.setattr(theme.ctypes, "windll", Mock(user32=user), raising=False)
+    frame = SimpleNamespace(winId=lambda: 780)
+    hwnd, excluded = theme.configure_overlay_win32(frame)
+    assert hwnd == 780 and excluded is True
+    assert user.affinity == 0x11
+    assert user.exstyle & 0x80000
+    assert user.owner == 0
+    assert user.exstyle & 0x08000080 == 0x08000080
+
+
 def _bind_capture_methods(dummy, app_module):
     for name in (
         "_capture_failures", "_widget_visible", "_hide_unprotected_overlay",

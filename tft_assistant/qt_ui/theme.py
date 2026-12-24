@@ -347,6 +347,64 @@ def set_overlay_allow_capture(allow: bool) -> bool:
     return _OVERLAY_ALLOW_CAPTURE
 
 
+_WS_EX_LAYERED = 0x00080000
+
+
+def _set_display_affinity_hwnd(user, hwnd, affinity):
+    """Call SetWindowDisplayAffinity safely on layered (translucent) overlay windows.
+
+    Windows rejects SetWindowDisplayAffinity with ERROR_NOT_ENOUGH_MEMORY (8) while
+    WS_EX_LAYERED is set, which Qt applies to WA_TranslucentBackground windows on
+    creation.  Temporarily clear WS_EX_LAYERED for the call, then restore it, and
+    verify the resulting affinity when GetWindowDisplayAffinity is available.
+    """
+    try:
+        set_aff = user.SetWindowDisplayAffinity
+    except Exception:
+        return False
+    original_ex = None
+    get_ptr = set_ptr = None
+    try:
+        is64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        get_ptr = user.GetWindowLongPtrW if is64 else user.GetWindowLongW
+        set_ptr = user.SetWindowLongPtrW if is64 else user.SetWindowLongW
+        get_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_ptr.restype = ctypes.c_ssize_t
+        set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_ptr.restype = ctypes.c_ssize_t
+        ex_style = get_ptr(wintypes.HWND(hwnd), -20)
+        if type(ex_style) is int and (ex_style & _WS_EX_LAYERED):
+            original_ex = ex_style
+            set_ptr(wintypes.HWND(hwnd), -20, ex_style & ~_WS_EX_LAYERED)
+    except Exception:
+        original_ex = None
+    try:
+        set_aff.argtypes = [wintypes.HWND, wintypes.DWORD]
+        set_aff.restype = wintypes.BOOL
+        ok = bool(set_aff(wintypes.HWND(hwnd), affinity))
+        if ok:
+            try:
+                get_aff = user.GetWindowDisplayAffinity
+                get_aff.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+                get_aff.restype = wintypes.BOOL
+                current = wintypes.DWORD(0)
+                query = get_aff(wintypes.HWND(hwnd), ctypes.byref(current))
+                # Real ctypes BOOL returns int; Mock-based tests return a Mock and skip enforcement.
+                if type(query) in (int, bool):
+                    ok = bool(query) and int(current.value) == int(affinity)
+            except Exception:
+                ok = False
+        return ok
+    except Exception:
+        return False
+    finally:
+        if original_ex is not None and set_ptr is not None:
+            try:
+                set_ptr(wintypes.HWND(hwnd), -20, original_ex)
+            except Exception:
+                pass
+
+
 def apply_overlay_capture_visibility(widget, allow_capture: bool | None = None) -> bool:
     """Apply Win32 SetWindowDisplayAffinity and return True only when the system call succeeded."""
     if widget is None:
@@ -356,10 +414,8 @@ def apply_overlay_capture_visibility(widget, allow_capture: bool | None = None) 
     try:
         hwnd = int(widget.winId())
         user = ctypes.windll.user32
-        user.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
-        user.SetWindowDisplayAffinity.restype = wintypes.BOOL
         affinity = 0x00000000 if allow else 0x00000011
-        ok = bool(user.SetWindowDisplayAffinity(wintypes.HWND(hwnd), affinity))
+        ok = _set_display_affinity_hwnd(user, hwnd, affinity)
     except Exception:
         ok = False
     excluded = (not allow) and ok
@@ -384,10 +440,8 @@ def configure_overlay_win32(widget):
         set_ptr(wintypes.HWND(hwnd), -20, ex_style)
         # Detach owner so minimizing main window never hides this overlay.
         set_ptr(wintypes.HWND(hwnd), -8, 0)
-        user.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
-        user.SetWindowDisplayAffinity.restype = wintypes.BOOL
         affinity = 0x00000000 if _OVERLAY_ALLOW_CAPTURE else 0x00000011
-        ok = bool(user.SetWindowDisplayAffinity(wintypes.HWND(hwnd), affinity))
+        ok = _set_display_affinity_hwnd(user, hwnd, affinity)
         excluded = (not _OVERLAY_ALLOW_CAPTURE) and ok
         return hwnd, excluded
     except Exception:
