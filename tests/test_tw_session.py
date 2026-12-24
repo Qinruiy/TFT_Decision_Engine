@@ -807,7 +807,7 @@ def test_scan_dispatched_before_exit_cannot_unfreeze_on_late_return(monkeypatch)
 
     # Dispatch a manual (non-auto) full scan BEFORE the player exits the augment view.
     QtApp._start_board_scan(win, Image.new("RGB", (10, 10)), catalog, trigger="hotkey")
-    assert not win.board_scan_busy or True
+    assert win.board_scan_busy is True
     # Player exits while the pre-exit scan is still in flight.
     QtApp.exit_augment_view(win)
     assert win._augment_view_exit_version == 1
@@ -1112,3 +1112,159 @@ def test_user_removed_nonempty_excludes_pillar_confirmation(monkeypatch):
     QtApp._sync_pillar_augments(win, ["DA_A"], object(), non_combat_evidence=True)
     assert win.owned_augments == ["DA_A"]
     assert "DA_B" not in win.owned_augments
+
+
+def test_probe_start_failure_clears_votes_and_requires_fresh_two_votes(monkeypatch):
+    import time
+    from queue import SimpleQueue
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from PIL import Image
+    from tft_assistant.qt_ui import app as app_module
+
+    records = []
+    monkeypatch.setattr(app_module.debug, "record", lambda event, **kw: records.append((event, kw)))
+    monkeypatch.setattr(app_module.capture, "is_foreground", lambda w: True)
+    pending = {"stage": "3-2", "choices": ["DA_A", "DA_B", "DA_C"], "closed_at": time.monotonic()}
+    pillar = SimpleNamespace(ready=True, read=lambda *a, **k: {"augments": ["DA_A"], "slots": []})
+    win = SimpleNamespace(
+        window_picker=SimpleNamespace(currentIndex=lambda: 0),
+        windows=[SimpleNamespace(standalone=True, handle=1)],
+        board_scanner=SimpleNamespace(pillar=pillar),
+        _pillar_busy=False, shop_scan_busy=False, _next_pillar_check=0.0,
+        capture_generation=7, _pillar_results=SimpleQueue(),
+        game_frames=SimpleNamespace(
+            foreground_strip=lambda w, box: (Image.new("RGB", (640, 360), "grey"), (2560, 1440))),
+        closed=False, session=SimpleNamespace(paused=False), _pending_aug_pick=pending,
+        _active_aug_session=None, _pillar_confirm_votes={"DA_A": 1},
+        owned_augments=[], _user_removed_augments=set(),
+        _augment_session_generation=0, last_board_scan={"stage": "3-2"},
+        state=SimpleNamespace(augments=[]), _last_auto_aug_round=None,
+        _save_active_match_state=lambda: None, last_direction_sig=None,
+        catalog=object(),
+    )
+    win._sync_pillar_augments = lambda *a, **k: QtApp._sync_pillar_augments(win, *a, **k)
+    monkeypatch.setattr(app_module, "has_enemy_healthbars", lambda image: False)
+
+    class _BrokenThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread unavailable")
+
+    # Probe startup failure must clear the prior first vote and release busy.
+    monkeypatch.setattr(app_module.threading, "Thread", _BrokenThread)
+    QtApp._probe_pillar(win, pending, 100.0)
+    assert win._pillar_busy is False
+    assert win._pillar_confirm_votes == {}
+    assert any(event == "augment.probe_failed" and kw.get("error") == "RuntimeError"
+               for event, kw in records)
+    assert win._pillar_results.empty()
+
+    # Successful probes after the failure start from zero: A becomes only vote #1, not #2.
+    monkeypatch.setattr(app_module.threading, "Thread",
+                        lambda target, **kw: SimpleNamespace(start=target))
+    QtApp._probe_pillar(win, pending, 200.0)
+    QtApp._drain_pillar_checks(win)
+    assert win._pillar_confirm_votes == {"DA_A": 1}
+    assert win.owned_augments == []
+
+    # A second consecutive successful probe confirms only after truly fresh two votes.
+    QtApp._probe_pillar(win, pending, 300.0)
+    QtApp._drain_pillar_checks(win)
+    assert win.owned_augments == ["DA_A"]
+    assert win._pending_aug_pick is None
+
+
+def test_scan_dispatched_before_clear_does_not_rebuild_active_or_pending(monkeypatch):
+    from queue import Queue
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from PIL import Image
+    from tft_assistant.data import DataStore
+    from tft_assistant.qt_ui import app as app_module
+
+    records = []
+    monkeypatch.setattr(app_module.debug, "record", lambda event, **kw: records.append((event, kw)))
+    catalog = DataStore().load()
+    choices = list(catalog.entities["augments"].keys())[:3]
+    win = _augment_view_scan_win(catalog, choices, _augment_session_generation=0,
+                                 _augment_view_exited_stage=None, _augment_view_exit_version=0,
+                                 _active_aug_session=None, _pending_aug_pick=None,
+                                 _pillar_confirm_votes={})
+    win.board_scan_busy = False
+    win.capture_generation = 1
+    win._set_busy_bar = lambda active: None
+    win._should_scan_augments = lambda trigger: True
+    scanner = Mock()
+    scanner.scan.return_value = {"stage": "2-1", "augment_choices": list(choices), "elapsed_ms": 5}
+    win._get_board_scanner = lambda cat: scanner
+    win.board_scan_results = Queue()
+    win.jev = None
+    tasks = []
+    monkeypatch.setattr(app_module.threading, "Thread",
+                        lambda target, **kw: SimpleNamespace(start=lambda: tasks.append(target)))
+
+    # Dispatch a card-containing full scan before the player clears owned augments.
+    QtApp._start_board_scan(win, Image.new("RGB", (10, 10)), catalog, trigger="hotkey")
+    assert win.board_scan_busy is True
+    # Clear owned augments while the scan is in flight -> bumps _augment_session_generation.
+    QtApp.clear_owned_augments(win)
+    assert win._augment_session_generation == 1
+    assert win._active_aug_session is None and win._pending_aug_pick is None
+
+    tasks[0]()
+    scan, returned_catalog, generation, restore, trigger, error = win.board_scan_results.get_nowait()
+    assert error is None and scan["_augment_session_generation"] == 0
+    exit_version = scan.pop("_augment_view_exit_version")
+    session_generation = scan.pop("_augment_session_generation")
+
+    # Late pre-clear scan with stale generation discards the augment part untouched.
+    win.last_board_scan = {"stage": "2-1", "augment_choices": list(choices)}
+    QtApp._apply_augment_scan(
+        win, scan, catalog, restore, trigger, 5,
+        exit_version=exit_version, session_generation=session_generation,
+    )
+    assert win._active_aug_session is None
+    assert win._pending_aug_pick is None
+    assert win._augment_view_exited_stage is None
+    assert win._pillar_confirm_votes == {}
+    assert "augment_choices" not in scan
+    assert "augment_choices" not in win.last_board_scan
+    assert win.owned_augments == []
+    assert any(event == "augment.stale_scan_ignored" and kw.get("stale_generation") is True
+               for event, kw in records)
+
+
+def test_exited_old_stage_scan_late_does_not_clear_exit_marker(monkeypatch):
+    from tft_assistant.qt_ui import app as app_module
+
+    records = []
+    monkeypatch.setattr(app_module.debug, "record", lambda event, **kw: records.append((event, kw)))
+    choices = ["DA_A", "DA_B", "DA_C"]
+    pending = {"choices": list(choices), "stage": "2-1", "closed_at": 100.0, "generation": 0}
+    win = _augment_view_scan_win(object(), choices)
+    win._pending_aug_pick = pending
+    win._augment_view_exited_stage = "2-1"
+    win._augment_view_exit_version = 1
+    win._augment_session_generation = 0
+    session = win._active_aug_session
+    # Pre-exit scan of a different (old) stage returns late after the player exited view on 2-1.
+    late_scan = {"stage": "3-3", "augment_choices": ["DA_X", "DA_Y", "DA_Z"], "elapsed_ms": 5}
+    win.last_board_scan = {"stage": "3-3", "augment_choices": ["DA_X", "DA_Y", "DA_Z"]}
+    QtApp._apply_augment_scan(
+        win, late_scan, object(), False, "hotkey", 5,
+        exit_version=0, session_generation=0,
+    )
+    assert win._augment_view_exited_stage == "2-1"
+    assert win._augment_view_exit_version == 1
+    assert win._active_aug_session is session and session.get("frozen") is True
+    assert win._pending_aug_pick is pending
+    assert win._pillar_confirm_votes == {}
+    assert win._recent_modal_choices == set()
+    assert win.last_augment_comparison == {"stale": True}
+    assert "augment_choices" not in late_scan
+    assert "augment_choices" not in win.last_board_scan
+    assert any(event == "augment.stale_scan_ignored" and kw.get("stale_exit") is True
+               for event, kw in records)

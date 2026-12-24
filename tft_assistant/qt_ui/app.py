@@ -2044,6 +2044,7 @@ class QtApp(QMainWindow):
         if trigger != "auto":
             self.set_status("正在扫描当前盘面…")
         exit_version = int(getattr(self, "_augment_view_exit_version", 0))
+        session_generation = int(getattr(self, "_augment_session_generation", 0))
         context = copy_context()
 
         def run():
@@ -2066,6 +2067,7 @@ class QtApp(QMainWindow):
                             debug.record('jev.crop_skipped')
                 if isinstance(scan, dict):
                     scan["_augment_view_exit_version"] = exit_version
+                    scan["_augment_session_generation"] = session_generation
                 self.board_scan_results.put((scan, catalog, generation, restore, trigger, None))
             except Exception as err:
                 tb = traceback.format_exc()[-600:]
@@ -2189,6 +2191,7 @@ class QtApp(QMainWindow):
 
     def _apply_board_scan(self, scan, catalog, restore, trigger):
         exit_version = scan.pop("_augment_view_exit_version", None) if isinstance(scan, dict) else None
+        session_generation = scan.pop("_augment_session_generation", None) if isinstance(scan, dict) else None
         if self._should_skip_board_scan_frame(scan, trigger):
             self._pillar_confirm_votes.clear()
             return
@@ -2196,7 +2199,10 @@ class QtApp(QMainWindow):
         self._update_match_progress_from_scan(scan)
         stabilized, elapsed = self._stabilize_board_scan(scan, trigger)
         if stabilized.get("augment_choices"):
-            self._apply_augment_scan(stabilized, catalog, restore, trigger, elapsed, exit_version=exit_version)
+            self._apply_augment_scan(
+                stabilized, catalog, restore, trigger, elapsed,
+                exit_version=exit_version, session_generation=session_generation,
+            )
             return
         self._resolve_pending_augment_choice(stabilized)
         self._finalize_board_scan(stabilized, catalog, restore, elapsed, trigger)
@@ -2329,30 +2335,35 @@ class QtApp(QMainWindow):
         elapsed = stabilized.get("elapsed_ms", 0)
         return stabilized, elapsed
 
-    def _apply_augment_scan(self, stabilized, catalog, restore, trigger, elapsed, exit_version=None):
+    def _apply_augment_scan(self, stabilized, catalog, restore, trigger, elapsed,
+                            exit_version=None, session_generation=None):
         stage = stabilized.get("stage")
         choices = list(stabilized["augment_choices"])
-        self._recent_modal_choices.update(c for c in choices if c)
-        self._pillar_confirm_votes.clear()
-        exited_stage = getattr(self, "_augment_view_exited_stage", None)
         current_exit_version = int(getattr(self, "_augment_view_exit_version", 0))
+        current_generation = int(getattr(self, "_augment_session_generation", 0))
         stale_exit_scan = exit_version is not None and exit_version != current_exit_version
-        if exited_stage is not None and exited_stage != stage:
-            self._augment_view_exited_stage = None
-            exited_stage = None
-        if stale_exit_scan and (exited_stage == stage or _augment_session_frozen(self._active_aug_session)):
-            # A full/non-auto scan dispatched before the user exited the view returned late:
-            # it must never unfreeze the session or pop the augment view back open.
+        stale_session_generation = (
+            session_generation is not None and session_generation != current_generation
+        )
+        if stale_exit_scan or stale_session_generation:
+            # A full/non-auto scan dispatched before an exit or before a session-generation
+            # invalidation returned late: discard the augment part BEFORE touching any augment
+            # state (never clear exit marker, rebuild active/pending, or pop the view back).
             stabilized.pop("augment_choices", None)
             if isinstance(self.last_board_scan, dict):
                 self.last_board_scan.pop("augment_choices", None)
-                self.last_board_scan.pop("augment_comparison", None)
-            self.last_augment_comparison = None
-            self._pillar_confirm_votes.clear()
-            debug.record("augment.view_stale_scan_ignored", stage=stage, trigger=trigger,
-                         exit_version=exit_version, current_version=current_exit_version)
+            debug.record("augment.stale_scan_ignored", stage=stage, trigger=trigger,
+                         exit_version=exit_version, current_version=current_exit_version,
+                         session_generation=session_generation, current_generation=current_generation,
+                         stale_exit=stale_exit_scan, stale_generation=stale_session_generation)
             self.update_overlay()
             return
+        self._recent_modal_choices.update(c for c in choices if c)
+        self._pillar_confirm_votes.clear()
+        exited_stage = getattr(self, "_augment_view_exited_stage", None)
+        if exited_stage is not None and exited_stage != stage:
+            self._augment_view_exited_stage = None
+            exited_stage = None
         is_new_sess = (self._active_aug_session is None or self._active_aug_session.get("stage") != stage)
         # Preserve a previously confirmed slot when hovering a card enlarges/occludes its title
         # into a transient blank reading (never blocks real rerolls where a new ID or reroll click occurs).
@@ -3193,6 +3204,7 @@ class QtApp(QMainWindow):
             threading.Thread(target=run, name='augment.pillar', daemon=True).start()
         except Exception as exc:
             self._pillar_busy = False
+            self._pillar_confirm_votes.clear()
             debug.record('augment.probe_failed', error=type(exc).__name__)
 
     def _drain_pillar_checks(self):
