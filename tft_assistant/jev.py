@@ -9,6 +9,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import socket
 import threading
 import time
@@ -49,11 +50,13 @@ UNKNOWN_CRITERIA = '選項不適用或沒有判斷依據'
 SHOP_UNKNOWN_CRITERIA = '證據不足或沒有合適選項'
 JEV_STAGE_RE = re.compile(r'[2-9]-[1-9]')
 JEV_TREND_RE = re.compile(r'(?:flat|(?:hp|gold|lvl)[+-][0-9]{1,4}(?:,(?:hp|gold|lvl)[+-][0-9]{1,4}){0,2})')
-_SHOP_REVIEW_SOURCE = object()
 _ASSET_LOCK = threading.Lock()
-_AUTHORIZED_ASSET_DIGESTS = set()
-_AUTHORIZED_ASSET_ORDER = []
+_PENDING_ASSET_AUTHS = {}
+_PENDING_ASSET_ORDER = []
+_PREPARED_ASSET_RECEIPTS = {}
+_PREPARED_ASSET_ORDER = []
 _ASSET_LIMIT = 64
+_RECEIPT_LIMIT = 64
 JEV_STATE_REQUIRED = frozenset({'game', 'season', 'stage', 'goal'})
 JEV_MEMORY_MAX_ITEMS = 4
 
@@ -614,6 +617,21 @@ def _normalize_questions_wire(questions, state, vocab):
     return out
 
 
+def _clean_png_from_image(image):
+    """Re-encode decoded pixels into a brand-new RGB PNG (no metadata/trailing data)."""
+    from PIL import Image
+    try:
+        source = image.convert("RGB")
+        fresh = Image.new("RGB", source.size)
+        fresh.paste(source, (0, 0))
+    except Exception as exc:
+        raise ValueError('Invalid Jev asset image') from exc
+    buffer = io.BytesIO()
+    fresh.save(buffer, format="PNG")
+    png = buffer.getvalue()
+    return base64.b64encode(png).decode('ascii'), hashlib.sha256(png).hexdigest()
+
+
 def _normalize_asset_data(data):
     _require(type(data) is str and re.fullmatch(r'[A-Za-z0-9+/=]{1,200000}', data),
              'Invalid Jev asset data')
@@ -632,47 +650,85 @@ def _normalize_asset_data(data):
             width, height = image.size
             _require(0 < width <= 1024 and 0 < height <= 256 and width * height <= 262144,
                      'Invalid Jev asset dimensions')
-            clean = image.convert('RGB')
+            return _clean_png_from_image(image)
     except ValueError:
         raise
     except Exception as exc:
         raise ValueError('Invalid Jev asset image') from exc
-    # Re-encode from decoded pixels only: strips trailing payloads and metadata.
-    buffer = io.BytesIO()
-    clean.save(buffer, format='PNG')
-    png = buffer.getvalue()
-    digest = hashlib.sha256(png).hexdigest()
-    return base64.b64encode(png).decode('ascii'), digest
 
 
-def _asset_authorized(digest):
+def _issue_asset_authorization(image, *, slot, raw, shop_units):
+    canonical_b64, digest = _clean_png_from_image(image)
+    token = secrets.token_hex(16)
     with _ASSET_LOCK:
-        return digest in _AUTHORIZED_ASSET_DIGESTS
+        _PENDING_ASSET_AUTHS[token] = {
+            'digest': digest, 'slot': slot, 'raw': raw,
+            'shop_units': tuple(shop_units), 'label_ref': 'fe7132a9-label',
+            'options': None,
+        }
+        _PENDING_ASSET_ORDER.append(token)
+        while len(_PENDING_ASSET_ORDER) > _ASSET_LIMIT:
+            old = _PENDING_ASSET_ORDER.pop(0)
+            _PENDING_ASSET_AUTHS.pop(old, None)
+    return canonical_b64, token
 
 
-def _authorize_asset_digest(digest):
+def _peek_pending_auth(token):
+    if type(token) is not str:
+        return None
     with _ASSET_LOCK:
-        if digest in _AUTHORIZED_ASSET_DIGESTS:
-            return
-        _AUTHORIZED_ASSET_DIGESTS.add(digest)
-        _AUTHORIZED_ASSET_ORDER.append(digest)
-        while len(_AUTHORIZED_ASSET_ORDER) > _ASSET_LIMIT:
-            old = _AUTHORIZED_ASSET_ORDER.pop(0)
-            _AUTHORIZED_ASSET_DIGESTS.discard(old)
+        return _PENDING_ASSET_AUTHS.get(token)
 
 
-def _normalize_wire_body(body, *, vision_authorized=False):
+def _bind_pending_auth_options(token, digest, options):
+    with _ASSET_LOCK:
+        auth = _PENDING_ASSET_AUTHS.get(token)
+        if not auth or auth.get('used') or auth.get('digest') != digest:
+            return False
+        if auth.get('options') is not None and auth.get('options') != tuple(options):
+            return False
+        auth['options'] = tuple(options)
+        return True
+
+
+def _consume_pending_auth(token):
+    if type(token) is not str:
+        return None
+    with _ASSET_LOCK:
+        return _PENDING_ASSET_AUTHS.pop(token, None)
+
+
+def _issue_prepared_receipt(canonical):
+    digest = hashlib.sha256(json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+    with _ASSET_LOCK:
+        _PREPARED_ASSET_RECEIPTS[digest] = True
+        _PREPARED_ASSET_ORDER.append(digest)
+        while len(_PREPARED_ASSET_ORDER) > _RECEIPT_LIMIT:
+            old = _PREPARED_ASSET_ORDER.pop(0)
+            _PREPARED_ASSET_RECEIPTS.pop(old, None)
+    return digest
+
+
+def _consume_prepared_receipt(canonical):
+    digest = hashlib.sha256(json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+    with _ASSET_LOCK:
+        if digest not in _PREPARED_ASSET_RECEIPTS:
+            return False
+        _PREPARED_ASSET_RECEIPTS.pop(digest, None)
+        try:
+            _PREPARED_ASSET_ORDER.remove(digest)
+        except ValueError:
+            pass
+        return True
+
+
+def _normalize_wire_body(body, *, vision_authorized=False, issue_receipt=False):
     """Validate AND reconstruct a fresh canonical payload from verified values only."""
     _require(type(body) is dict, 'Jev request body must be a dict')
-    trusted_review = body.get('_review_source') is _SHOP_REVIEW_SOURCE
     allowed_top = {'model', 'state', 'questions', 'assets'}
-    extras = set(body) - allowed_top
-    if extras:
-        _require(trusted_review and extras == {'_review_source'},
-                 'Jev request body contains unexpected top-level fields')
+    extra_keys = set(body) - allowed_top
+    _require(extra_keys <= {'_asset_token'}, 'Jev request body contains unexpected top-level fields')
     _require({'model', 'state', 'questions'} <= set(body), 'Jev request body missing required fields')
-    _require(set(body) <= allowed_top | ({'_review_source'} if trusted_review else set()),
-             'Jev request body contains unexpected top-level fields')
     _require(body.get('model') == 'jev-latest', 'Unexpected Jev model')
     vocab = _catalog_vocab()
     state = _normalize_state_wire(body.get('state'), vocab)
@@ -681,8 +737,10 @@ def _normalize_wire_body(body, *, vision_authorized=False):
         _require(type(state.get('level')) is int and type(state.get('gold')) is int,
                  'state missing required level/gold')
     out = {'model': 'jev-latest', 'state': state, 'questions': questions}
+    asset_token = body.get('_asset_token')
     if 'assets' in body:
         _require(vision_authorized, 'Jev assets require vision authorization')
+        _require(type(asset_token) is str, 'Jev assets require one-time shop authorization')
         assets = body.get('assets')
         _require(type(assets) is dict and set(assets) == {'fe7132a9-label'}, 'Invalid Jev assets')
         _require(state.get('label') == 'fe7132a9-label', 'Jev assets require matching state label')
@@ -692,31 +750,46 @@ def _normalize_wire_body(body, *, vision_authorized=False):
                  'Jev asset contains unexpected fields')
         _require(asset.get('type') == 'image' and asset.get('format') == 'png', 'Invalid Jev asset type')
         canonical_b64, digest = _normalize_asset_data(asset.get('data_base64'))
-        if trusted_review:
-            _authorize_asset_digest(digest)
-        else:
-            _require(_asset_authorized(digest), 'Unauthorized Jev asset')
+        auth = _consume_pending_auth(asset_token)
+        _require(auth is not None, 'Unknown or reused Jev asset authorization')
+        _require(auth.get('digest') == digest, 'Jev asset changed after crop authorization')
+        _require(auth.get('label_ref') == state.get('label'), 'Jev asset label mismatch')
+        shop_options = questions['shop'].get('options') or {}
+        expected_options = tuple(str(shop_options[key]) for key in
+                                 sorted(shop_options, key=lambda k: int(k[1:])))
+        _require(auth.get('options') is not None and tuple(auth.get('options')) == expected_options,
+                 'Jev asset shop candidates mismatch')
         out['assets'] = {'fe7132a9-label': {'type': 'image', 'format': 'png',
                                              'data_base64': canonical_b64}}
     else:
+        _require(asset_token is None, 'Jev asset token without assets')
         _require('label' not in state, 'Invalid state label')
         _require('shop' not in questions, 'Orphan shop question without assets')
+    if issue_receipt and 'assets' in out:
+        _issue_prepared_receipt(out)
     return out
 
 
 def _validate_wire_body(body, *, vision_authorized=None):
     if vision_authorized is None:
         vision_authorized = os.getenv('TDE_JEV_VISION') == '1'
-    _normalize_wire_body(body, vision_authorized=vision_authorized)
+    _normalize_wire_body(body, vision_authorized=vision_authorized, issue_receipt=False)
 
 
 def prepare_outbound_body(body, *, vision_authorized=False):
-    """Validate before budget deduction and return the canonical payload to send."""
-    return _normalize_wire_body(body, vision_authorized=vision_authorized)
+    """Validate before budget deduction, consume one-time auth and return canonical payload."""
+    return _normalize_wire_body(body, vision_authorized=vision_authorized, issue_receipt=True)
 
 
 def request(body):
-    canonical = _normalize_wire_body(body, vision_authorized=os.getenv('TDE_JEV_VISION') == '1')
+    vision = os.getenv('TDE_JEV_VISION') == '1'
+    if type(body) is dict and 'assets' in body and '_asset_token' not in body:
+        # Canonical payload previously validated by prepare_outbound_body: consume its
+        # single-use prepared receipt after independently recomputing the canonical form.
+        canonical = _normalize_wire_body_for_receipt(body, vision_authorized=vision)
+        _require(_consume_prepared_receipt(canonical), 'Unprepared or reused Jev asset payload')
+    else:
+        canonical = _normalize_wire_body(body, vision_authorized=vision)
     headers = {'Authorization': 'Bearer ' + os.environ['TYPESAFE_API_KEY'].strip(),
                'Content-Type': 'application/json'}
     if canonical.get('assets'):
@@ -735,6 +808,39 @@ def request(body):
         return json.loads(response.read(65536))
     finally:
         conn.close()
+
+
+def _normalize_wire_body_for_receipt(body, *, vision_authorized=False):
+    """Validate an already-canonical body without consuming any new shop authorization."""
+    _require(type(body) is dict, 'Jev request body must be a dict')
+    _require(set(body) <= {'model', 'state', 'questions', 'assets'},
+             'Jev request body contains unexpected top-level fields')
+    _require({'model', 'state', 'questions'} <= set(body), 'Jev request body missing required fields')
+    _require(body.get('model') == 'jev-latest', 'Unexpected Jev model')
+    vocab = _catalog_vocab()
+    state = _normalize_state_wire(body.get('state'), vocab)
+    questions = _normalize_questions_wire(body.get('questions'), state, vocab)
+    if set(questions) - {'augment', 'shop'}:
+        _require(type(state.get('level')) is int and type(state.get('gold')) is int,
+                 'state missing required level/gold')
+    out = {'model': 'jev-latest', 'state': state, 'questions': questions}
+    if 'assets' in body:
+        _require(vision_authorized, 'Jev assets require vision authorization')
+        assets = body.get('assets')
+        _require(type(assets) is dict and set(assets) == {'fe7132a9-label'}, 'Invalid Jev assets')
+        _require(state.get('label') == 'fe7132a9-label', 'Jev assets require matching state label')
+        _require('shop' in questions, 'Jev assets require matching shop question')
+        asset = assets['fe7132a9-label']
+        _require(type(asset) is dict and set(asset) == {'type', 'format', 'data_base64'},
+                 'Jev asset contains unexpected fields')
+        _require(asset.get('type') == 'image' and asset.get('format') == 'png', 'Invalid Jev asset type')
+        canonical_b64, _digest = _normalize_asset_data(asset.get('data_base64'))
+        out['assets'] = {'fe7132a9-label': {'type': 'image', 'format': 'png',
+                                             'data_base64': canonical_b64}}
+    else:
+        _require('label' not in state, 'Invalid state label')
+        _require('shop' not in questions, 'Orphan shop question without assets')
+    return out
 
 
 def _memory_text(value, limit=48):
@@ -1295,6 +1401,7 @@ def render(response, labels, diagnostics=None):
 def shop_crop(frame, scan):
     """Return only an unresolved shop name bar from a foreground game window."""
     from .board_scanner import SHOP_CARD_W_H, SHOP_CENTER_CX, SHOP_STEP_H, SHOP_NAME_W_H, load_calibration
+    from PIL import Image
     if not frame.info.get('tde_window_capture') or scan.get('augment_choices'):
         return None
     units = scan.get('shop_units') or []
@@ -1311,28 +1418,41 @@ def shop_crop(frame, scan):
         y = round((.963 + cal['shop_dy']) * h)
         width, height = round(SHOP_NAME_W_H * scale * h), round(.031 * h)
         if .1*w < x < .9*w and .9*h < y < h and 0 < width < .2*w:
-            crop = frame.crop((x, y, x + width, y + height))
-            crop.info = dict(crop.info)
-            crop.info['tde_shop_crop'] = True
-            return (i, raw, tuple(units)), crop
+            source = frame.crop((x, y, x + width, y + height)).convert("RGB")
+            clean = Image.new("RGB", source.size)
+            clean.paste(source, (0, 0))
+            clean_b64, token = _issue_asset_authorization(
+                clean, slot=i, raw=raw, shop_units=tuple(units))
+            clean._jev_asset_token = token
+            clean._jev_asset_b64 = clean_b64
+            return (i, raw, tuple(units)), clean
     return None
 
 
 def add_review(body, labels, review, cat):
-    """Attach a shop-label crop only when the image carries shop_crop provenance."""
-    (slot, raw, _), image = review
-    if not isinstance(getattr(image, 'info', None), dict) or image.info.get('tde_shop_crop') is not True:
+    """Attach a shop-label crop only with a live one-time shop_crop authorization."""
+    (slot, raw, shop_units), image = review
+    token = getattr(image, '_jev_asset_token', None) if image is not None else None
+    auth = _peek_pending_auth(token)
+    if not auth:
+        return False
+    if auth.get('slot') != slot or auth.get('raw') != raw or tuple(auth.get('shop_units') or ()) != tuple(shop_units or ()):
+        return False
+    try:
+        canonical_b64, digest = _clean_png_from_image(image)
+    except ValueError:
+        return False
+    if digest != auth.get('digest'):
         return False
     names = [cat.display_name(uid) for uid in cat.entities['champions']]
     names = sorted({s for s in names if set(s).intersection(raw)})[:8]
     if not names:
         return False
-    data = io.BytesIO()
-    image.convert('RGB').save(data, format='PNG')
-    ref = 'fe7132a9-label'
-    body['assets'] = {ref: {'type': 'image', 'format': 'png',
-                            'data_base64': base64.b64encode(data.getvalue()).decode('ascii')}}
-    body['_review_source'] = _SHOP_REVIEW_SOURCE
+    if not _bind_pending_auth_options(token, digest, names):
+        return False
+    ref = auth.get('label_ref') or 'fe7132a9-label'
+    body['assets'] = {ref: {'type': 'image', 'format': 'png', 'data_base64': canonical_b64}}
+    body['_asset_token'] = token
     body['state']['label'] = ref
     options = {f'u{i}': s for i, s in enumerate(names)}
     body['questions']['shop'] = choice('只依照 label 圖片辨識商店名稱，模糊或不符請選 unknown。', options)
@@ -1550,8 +1670,9 @@ class Advisor:
         if not job:
             return ''
         body, labels = job
-        if review:
-            add_review(body, labels, review, cat)
+        if review and not add_review(body, labels, review, cat):
+            debug.record('jev.payload_rejected', reason='invalid or reused shop review image')
+            return ''
         try:
             canonical_body = prepare_outbound_body(body, vision_authorized=self.vision)
         except ValueError as exc:

@@ -25,6 +25,7 @@ class SessionTracker:
         self.match_epoch = 0
         self.uncertain = False
         self._uncertain_empty = False
+        self._recovery_markers = []
         self._seen = set()
         self._seen_order = deque()
         self._settled = set()
@@ -87,6 +88,69 @@ class SessionTracker:
         self.phase = phase
         return True
 
+    def _resolve_empty_recovery(self):
+        """Resolve an empty-log uncertainty only with an unseen non-game boundary + InGame."""
+        markers = self._recovery_markers
+        last_boundary = -1
+        chosen = None
+        for idx, (stamp, phase) in enumerate(markers):
+            key = (stamp, phase)
+            if key in self._seen:
+                continue
+            if phase == 'InGame':
+                if last_boundary >= 0 and stamp not in self._settled:
+                    chosen = (idx, stamp)
+            else:
+                last_boundary = idx
+        if chosen is None:
+            return False
+        chosen_idx, chosen_stamp = chosen
+        # Ensure no unseen non-game marker after the chosen start settles it as ended.
+        trailing_non_game = None
+        for stamp, phase in markers[chosen_idx + 1:]:
+            key = (stamp, phase)
+            if key in self._seen:
+                continue
+            if phase == 'InGame':
+                continue
+            trailing_non_game = (stamp, phase)
+        # Process new markers in order, but only initialize the single chosen match epoch.
+        old_match = self.match
+        if old_match:
+            self._mark_settled(old_match)
+        for idx, (stamp, phase) in enumerate(markers):
+            key = (stamp, phase)
+            if key in self._seen:
+                continue
+            self._seen.add(key)
+            self._seen_order.append(key)
+            if phase != 'InGame':
+                if idx == chosen_idx:
+                    continue
+                continue
+            if idx != chosen_idx:
+                # Earlier unseen match starts inside the recovery buffer are superseded
+                # by the chosen trusted match and must not open budgets themselves.
+                if stamp != chosen_stamp:
+                    self._mark_settled(stamp)
+                continue
+            self.match = stamp
+            self.phase = 'InGame'
+            self.match_epoch += 1
+        if trailing_non_game is not None:
+            self._mark_settled(chosen_stamp)
+            self.match = None
+            self.phase = trailing_non_game[1]
+        self._recovery_markers = []
+        self.uncertain = False
+        self._uncertain_empty = False
+        # Trim seen order bookkeeping.
+        while len(self._seen_order) > _MAX_SEEN_MARKERS:
+            old = self._seen_order.popleft()
+            if old in self._seen and old != (chosen_stamp, 'InGame'):
+                self._seen.discard(old)
+        return True
+
     def poll(self):
         try:
             with self.path.open('rb') as stream:
@@ -105,6 +169,7 @@ class SessionTracker:
                     return self.phase
                 stream.seek(self.offset)
                 new_event = False
+                recovering = self._uncertain_empty
                 for line in stream:
                     if not line.endswith(b'\n'):
                         break  # Retry an incomplete marker on the next tick.
@@ -115,12 +180,16 @@ class SessionTracker:
                     if not event:
                         continue
                     stamp, phase = (part.decode('ascii') for part in event.groups())
+                    if recovering:
+                        if len(self._recovery_markers) < 1024:
+                            self._recovery_markers.append((stamp, phase))
+                        continue
                     if self._apply_marker(stamp, phase):
                         new_event = True
-                if self._uncertain_empty:
-                    if new_event:
-                        self.uncertain = False
-                        self._uncertain_empty = False
+                if recovering:
+                    if not self._resolve_empty_recovery():
+                        self.uncertain = True
+                        self._uncertain_empty = True
                 else:
                     # Readable non-empty log resolves a transient I/O uncertainty.
                     self.uncertain = False
