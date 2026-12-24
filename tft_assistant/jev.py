@@ -15,21 +15,45 @@ from . import diagnostics as debug
 from .data import DATA
 
 
+class JevProxyConfigError(ValueError):
+    """Raised when Jev has no usable proxy configuration; never falls back to direct."""
+
+
+class JevProxyConnectionError(OSError):
+    """Raised when the configured HTTP proxy refuses or fails the tunnel."""
+
+
+def _proxy_setting():
+    """Return (setting, source): blank env falls back to the config file, then fails closed."""
+    env = os.getenv('TYPESAFE_API_PROXY')
+    if env is not None and env.strip():
+        return env.strip(), 'env'
+    try:
+        text = (DATA / 'config/jev-proxy.txt').read_text(encoding='utf-8-sig')
+    except FileNotFoundError:
+        raise JevProxyConfigError(
+            'TypeSafe proxy is not configured; set TYPESAFE_API_PROXY=direct to explicitly allow direct access'
+        ) from None
+    except OSError as exc:
+        raise JevProxyConfigError('Cannot read TypeSafe proxy config: ' + str(exc)) from exc
+    value = text.strip()
+    if not value:
+        raise JevProxyConfigError('TypeSafe proxy config file is empty')
+    return value, 'file'
+
+
 def _connection():
-    proxy = os.getenv('TYPESAFE_API_PROXY')
-    if proxy is None:
-        try:
-            proxy = (DATA / 'config/jev-proxy.txt').read_text(encoding='utf-8-sig')
-        except FileNotFoundError:
-            proxy = ''
-    proxy = proxy.strip()
-    if not proxy or proxy.lower() == 'direct':
-        return http.client.HTTPSConnection('api.typesafe.ai', timeout=4)
+    proxy, _source = _proxy_setting()
+    if proxy.lower() == 'direct':
+        conn = http.client.HTTPSConnection('api.typesafe.ai', timeout=4)
+        conn._jev_uses_proxy = False
+        return conn
     url = urlsplit(proxy if '://' in proxy else 'http://' + proxy)
     if (url.scheme != 'http' or not url.hostname or url.username is not None
             or url.path not in ('', '/') or url.query or url.fragment or url.port == 0):
-        raise ValueError('Invalid TypeSafe HTTP proxy')
+        raise JevProxyConfigError('Invalid TypeSafe HTTP proxy')
     conn = http.client.HTTPSConnection(url.hostname, url.port or 80, timeout=4)
+    conn._jev_uses_proxy = True
     conn.set_tunnel('api.typesafe.ai', 443)
     return conn
 
@@ -40,9 +64,15 @@ def request(body):
     if body.get('assets'):
         headers['TypeSafe-Danger-Zone-Images'] = 'true'
     conn = _connection()
+    uses_proxy = bool(getattr(conn, '_jev_uses_proxy', False))
     try:
-        conn.request('POST', '/v1/systemone', json.dumps(body, ensure_ascii=False).encode(), headers)
-        response = conn.getresponse()
+        try:
+            conn.request('POST', '/v1/systemone', json.dumps(body, ensure_ascii=False).encode(), headers)
+            response = conn.getresponse()
+        except OSError as exc:
+            if uses_proxy:
+                raise JevProxyConnectionError('TypeSafe proxy connection failed: ' + str(exc)) from exc
+            raise
         if response.status != 200:
             raise ConnectionError(response.status)
         return json.loads(response.read(65536))
@@ -92,18 +122,26 @@ def tempo_options(state):
     return actions
 
 
+_GOAL_TEXT = {
+    'placement': '優先穩定進前四',
+    'win': '優先爭取第一名',
+    'top4': '優先爭取前四名',
+}
+
+
 def plan(scan, payload, cat, owned, goal, target):
     """Project a small allowlist. Never serialize the scan, player data or UI."""
     mode = payload.get('mode')
     stage = scan.get('stage') or ''
-    if mode not in ('locked', 'comps', 'augments') or not re.fullmatch(r'[2-9]-[1-9]', stage):
+    goal_text = _GOAL_TEXT.get(goal)
+    if mode not in ('locked', 'comps', 'augments') or not re.fullmatch(r'[2-9]-[1-9]', stage) or not goal_text:
         return None
     name = cat.display_name
     def augment(uid):
         desc = (cat.tw_descriptions or {}).get(uid) or cat.entities['augments'].get(uid, {}).get('description', '')
         return name(uid) + ' ' + re.sub(r'<[^>]*>|\s+', '', desc or '')[:180]
 
-    state = {'game': '聯盟戰棋', 'season': cat.season, 'stage': stage, 'goal': goal,
+    state = {'game': '聯盟戰棋', 'season': cat.season, 'stage': stage, 'goal': goal_text,
              'level': scan.get('level'), 'gold': scan.get('gold'),
              'last_combat_roster': [name(x) for x in scan.get('roster_ids') or ()],
              'roster_cached': bool(scan.get('roster_cached')),
@@ -111,7 +149,6 @@ def plan(scan, payload, cat, owned, goal, target):
              'equipped': sorted(name(x) for x in scan.get('equipped_items') or ()),
              'inventory': sorted(name(x) for x in scan.get('inventory_items') or ()),
              'augments': [augment(x) for x in owned]}
-    state['goal'] = {'placement': '優先穩定進前四', 'win': '優先爭取第一名'}.get(goal, goal)
     stars = roster_stars(scan)
     if stars:
         state['last_known_stars'] = {name(uid): count for uid, count in stars.items()}
@@ -304,6 +341,10 @@ class Advisor:
             code = exc.args[0] if exc.args else None
             status = f'http_{code}' if type(code) is int else 'network'
             text, tokens = '', 0
+        except JevProxyConfigError:
+            text, tokens, status = '', 0, 'proxy_config'
+        except JevProxyConnectionError:
+            text, tokens, status = '', 0, 'proxy_error'
         except Exception as exc:
             text, tokens, status = '', 0, type(exc).__name__
         self.results.put((token, text, status, tokens, details))
@@ -317,6 +358,11 @@ class Advisor:
                 self.blocked = True
                 self.notice = ('Jev 目前未在此地區提供服務，已使用本機建議。' if status == 'http_451'
                                else 'Jev 授權失敗，已使用本機建議。')
+            elif status == 'proxy_config':
+                self.blocked = True
+                self.notice = 'Jev 代理設定為空或無效，已停止雲端請求，請檢查代理設定。'
+            elif status == 'proxy_error':
+                self.notice = 'Jev 代理連線失敗，不會改走直連。'
             if match is not self.match:
                 continue
             fresh = key == self.current and now - started <= 6
@@ -328,50 +374,83 @@ class Advisor:
             if text and fresh:
                 self.visible = (key, text, now + (10 if key[0] == 'augments' else 25))
 
-    def advise(self, scan, payload, cat, owned, goal, target, *, now=None):
-        now = time.monotonic() if now is None else now
+    def _review_for(self, scan, mode):
+        review = self.review if mode in ('locked', 'comps') else None
+        if review and review[0][2] != tuple(scan.get('shop_units') or ()):
+            return None
+        return review
+
+    def _build_identity(self, scan, payload, owned, goal, target, review):
+        """Build the dedupe/cooldown identity from only the fields that can reach a request."""
         mode = payload.get('mode')
         offers = tuple(i.get('id') for i in payload.get('items', [])[:3])
         crafts = tuple(i.get('id') for i in (payload.get('default_detail') or {}).get('craftable_now') or [])
-        review = self.review if mode in ('locked', 'comps') else None
-        if review and review[0][2] != tuple(scan.get('shop_units') or ()):
-            review = None
+        stage = scan.get('stage') or ''
         gold = scan.get('gold') or 0
+        remaining = experience(scan)
+        if mode == 'augments':
+            # The modal covers the HUD. Ignore OCR drift and local ranking order.
+            identity = (mode, stage, (target or {}).get('id'), goal, tuple(owned),
+                        tuple(sorted(x for x in offers if x)))
+            return identity, mode, stage, gold, remaining, crafts
         identity = (mode, scan.get('stage'), (target or {}).get('id'), goal, tuple(owned), offers, crafts,
                     tuple(sorted(t['id'] for t in scan.get('traits') or [] if t.get('id') and t.get('active', True))),
                     scan.get('level'), gold if gold < 10 else gold // 10 + 10, review[0] if review else None,
                     tuple(sorted(scan.get('inventory_items') or ())), tuple(scan.get('roster_ids') or ()),
                     tuple(sorted(scan.get('equipped_items') or ())))
-        stage = scan.get('stage') or ''
-        remaining = experience(scan)
         identity += (remaining, gold if remaining else None, tuple(sorted(roster_stars(scan).items())),
                      bool(scan.get('roster_cached')))
+        return identity, mode, stage, gold, remaining, crafts
+
+    def _within_budget(self, now, mode, stage, identity):
+        """Return True only when all session, per-stage and cooldown guards allow a request."""
+        if self.blocked or self.pending or now < self.backoff or self.used >= 24 or identity in self.sent:
+            return False
+        if mode != 'augments' and (now < self.next_call or self.used >= 20):
+            return False
+        # Leave at least eight requests available from stage 5 onwards.
+        if mode == 'augments' and self.augment_calls.get(stage, 0) >= 3:
+            return False
+        if stage[:1] in ('2', '3', '4') and self.used >= {'2': 6, '3': 11, '4': 16}[stage[0]]:
+            return False
+        return True
+
+    def _event_key(self, scan, mode, owned, goal, target, stage, gold, remaining, crafts):
+        """Ignore routine rounds and small gold changes; preserve calls for new decisions."""
+        # A newly affordable level and major round milestones warrant a new decision.
+        affordable = remaining is not None and gold >= (remaining + 3) // 4 * 4
+        milestone = max((m for m in ('3-2', '4-2', '4-5') if m[0] == stage[:1] and m <= stage),
+                        default=stage.split('-')[0])
+        return (milestone, affordable, mode, (target or {}).get('id'), goal, tuple(owned),
+                scan.get('level'), crafts, tuple(scan.get('roster_ids') or ()))
+
+    def _dispatch(self, token, body, labels, mode, stage, event, now):
+        self.pending = token
+        self.used += 1
+        self.sent.add(token[1])
+        self.backoff = now + 2
         if mode == 'augments':
-            # The modal covers the HUD. Ignore OCR drift and local ranking order.
-            identity = (mode, stage, (target or {}).get('id'), goal, tuple(owned),
-                        tuple(sorted(x for x in offers if x)))
+            self.augment_calls[stage] = self.augment_calls.get(stage, 0) + 1
+        else:
+            self.last_event = event
+            self.next_call = now + 40
+        threading.Thread(target=self._run, args=(token, body, labels), daemon=True, name='jev.advice').start()
+
+    def advise(self, scan, payload, cat, owned, goal, target, *, now=None):
+        now = time.monotonic() if now is None else now
+        mode = payload.get('mode')
+        review = self._review_for(scan, mode)
+        identity, mode, stage, gold, remaining, crafts = self._build_identity(
+            scan, payload, owned, goal, target, review)
         if identity != self.current:
             self.visible = None
             self.current = identity
         self._drain(now)
         if self.visible and now < self.visible[2]:
             return self.visible[1]
-        if self.blocked or self.pending or now < self.backoff or self.used >= 24 or identity in self.sent:
+        if not self._within_budget(now, mode, stage, identity):
             return ''
-        if mode != 'augments' and (now < self.next_call or self.used >= 20):
-            return ''
-        # Leave at least eight requests available from stage 5 onwards.
-        if mode == 'augments' and self.augment_calls.get(stage, 0) >= 3:
-            return ''
-        if stage[:1] in ('2', '3', '4') and self.used >= {'2': 6, '3': 11, '4': 16}[stage[0]]:
-            return ''
-        # Ignore routine rounds and small gold changes. Preserve calls for new decisions.
-        # A newly affordable level and major round milestones warrant a new decision.
-        affordable = remaining is not None and gold >= (remaining + 3) // 4 * 4
-        milestone = max((m for m in ('3-2', '4-2', '4-5') if m[0] == stage[:1] and m <= stage),
-                        default=stage.split('-')[0])
-        event = (milestone, affordable, mode, (target or {}).get('id'), goal, tuple(owned),
-                 scan.get('level'), crafts, tuple(scan.get('roster_ids') or ()))
+        event = self._event_key(scan, mode, owned, goal, target, stage, gold, remaining, crafts)
         if mode != 'augments' and self.last_event == event and not review:
             return ''
         # Ordinary shop refreshes never trigger cloud requests.
@@ -385,14 +464,5 @@ class Advisor:
         if review:
             add_review(body, labels, review, cat)
         token = (self.match, identity, now)
-        self.pending = token
-        self.used += 1
-        self.sent.add(identity)
-        self.backoff = now + 2
-        if mode == 'augments':
-            self.augment_calls[stage] = self.augment_calls.get(stage, 0) + 1
-        else:
-            self.last_event = event
-            self.next_call = now + 40
-        threading.Thread(target=self._run, args=(token, body, labels), daemon=True, name='jev.advice').start()
+        self._dispatch(token, body, labels, mode, stage, event, now)
         return ''

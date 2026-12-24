@@ -2071,7 +2071,7 @@ class QtUpdateDialog(QDialog):
                     f"TDE_Patch_{ver}.zip" if use_patch else f"TDE_{ver}.zip"
                 )
                 try:
-                    download_release_zip(
+                    downloaded = download_release_zip(
                         plan["info"],
                         tmp_zip,
                         progress_cb=on_progress,
@@ -2088,15 +2088,18 @@ class QtUpdateDialog(QDialog):
                     use_patch = False
                     self._queue.put(("progress", 0, int(info.get("size") or 0), 0.0, "增量包拉取失败，自动回退完整便携包..."))
                     tmp_zip = Path(_tempfile.gettempdir()) / "tde_update" / f"TDE_{ver}.zip"
-                    download_release_zip(
+                    downloaded = download_release_zip(
                         info,
                         tmp_zip,
                         progress_cb=on_progress,
                         cancel_event=self._cancel_event,
                         patch_mode=False,
                     )
+                verified_sha = downloaded.get("sha256") or ""
                 self._queue.put(("progress", 1, 1, 0.0, "校验通过，正在解压并准备重启更新..."))
-                staged = stage_and_build_updater_script(tmp_zip, install_dir, patch_mode=use_patch)
+                staged = stage_and_build_updater_script(
+                    tmp_zip, install_dir, patch_mode=use_patch, expected_sha256=verified_sha,
+                )
                 self._queue.put(("ready", staged["script_path"]))
             except UpdateCancelledError:
                 self._queue.put(("cancelled",))

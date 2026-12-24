@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 import zipfile
 
@@ -52,6 +53,24 @@ class UpdateError(RuntimeError):
 
 class UpdateCancelledError(UpdateError):
     """Raised when the user cancels an active update download."""
+
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _trusted_https_url(url: str) -> bool:
+    """Only credential-free HTTPS URLs are allowed for downloads and probing."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    return (parts.scheme.lower() == "https" and bool(parts.hostname)
+            and parts.username is None and parts.password is None)
+
+
+def _clean_sha256(value) -> str:
+    sha = str(value or "").strip().lower()
+    return sha if _SHA256_RE.fullmatch(sha) else ""
 
 
 def is_frozen_portable() -> bool:
@@ -192,9 +211,7 @@ def _parse_patch_dict(raw_patch) -> dict | None:
         sz = int(raw_patch.get("size") or 0)
     except (TypeError, ValueError):
         sz = 0
-    sha = str(raw_patch.get("sha256") or "").strip().lower()
-    if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
-        sha = ""
+    sha = _clean_sha256(raw_patch.get("sha256"))
     rhash = str(raw_patch.get("runtime_hash") or "").strip().lower()
     return {
         "filename": str(raw_patch.get("filename") or PATCH_ASSET_NAME).strip(),
@@ -222,9 +239,7 @@ def _parse_manifest_payload(payload: dict) -> dict | None:
         size = int(payload.get("size") or 0)
     except (TypeError, ValueError):
         size = 0
-    sha = str(payload.get("sha256") or "").strip().lower()
-    if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
-        sha = ""
+    sha = _clean_sha256(payload.get("sha256"))
     return {
         "tag": tag,
         "version": tag.lstrip("vV"),
@@ -335,16 +350,18 @@ def build_download_candidates(info: dict) -> list[tuple[str, str]]:
     seen: set[str] = set()
 
     def _add(bucket: list[tuple[str, str]], label: str, url: str) -> None:
-        if url and url not in seen:
+        if url and url not in seen and _trusted_https_url(url):
             seen.add(url)
             bucket.append((label, url))
 
     for u in raw_urls:
+        if not _trusted_https_url(u):
+            continue
         if u.startswith("https://github.com/"):
             _add(direct_gh, "GitHub 官方源", u)
             for plabel, prefix in GITHUB_PROXY_PREFIXES:
                 _add(proxied_gh, plabel, f"{prefix}{u}")
-        elif u.startswith(("http://", "https://")):
+        else:
             _add(direct_non_gh, "直连高速源", u)
 
     return direct_non_gh + direct_gh + proxied_gh
@@ -393,6 +410,8 @@ def _probe_download_candidate(
     probe_bytes: int = 65536,
 ) -> tuple[bool, float, str, str]:
     """Probe a candidate URL with a tiny ranged GET (64 KB) to measure live throughput & reachability."""
+    if not _trusted_https_url(url):
+        return False, 0.0, label, url
     t0 = time.monotonic()
     try:
         req = urllib.request.Request(
@@ -521,11 +540,14 @@ def download_release_zip(
     slow_check_after: float = 6.0,
 ) -> dict:
     """Download & verify portable or patch zip with concurrent node racing & low-speed auto-failover."""
-    candidates = build_download_candidates(info)
+    raw_sha = str(info.get("sha256") or "").strip().lower()
+    if not _SHA256_RE.fullmatch(raw_sha):
+        raise UpdateError("缺少或格式无效的 SHA-256 摘要，已中止下载")
+    expected_sha = raw_sha
+    candidates = [c for c in build_download_candidates(info) if _trusted_https_url(c[1])]
     if not candidates:
-        raise UpdateError("该版本未提供可直接下载的更新包地址")
+        raise UpdateError("该版本未提供可信的 HTTPS 更新包地址")
 
-    expected_sha = str(info.get("sha256") or "").strip().lower()
     expected_size = int(info.get("size") or 0)
     if race and len(candidates) >= 2:
         if progress_cb:
@@ -544,6 +566,8 @@ def download_release_zip(
         if progress_cb:
             progress_cb(0, expected_size, 0.0, f"正在连接 {label}...")
         try:
+            if not _trusted_https_url(url):
+                raise UpdateError("拒绝非 HTTPS 下载来源")
             req = urllib.request.Request(url, headers={"User-Agent": f"TDE/{APP_VERSION}"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 hdr_len = resp.headers.get("Content-Length")
@@ -586,7 +610,7 @@ def download_release_zip(
                 raise UpdateError(f"下载体积过小（{downloaded} 字节），疑似无效响应")
 
             actual_sha = hasher.hexdigest().lower()
-            if expected_sha and actual_sha != expected_sha:
+            if actual_sha != expected_sha:
                 raise UpdateError("SHA-256 校验不一致，已拒绝该镜像包")
 
             if progress_cb:
@@ -646,12 +670,20 @@ def stage_and_build_updater_script(
     staging_root: Path | None = None,
     launch_exe: bool = True,
     patch_mode: bool = False,
+    expected_sha256: str | None = None,
 ) -> dict:
     """Safely extract full or incremental patch zip to staging and generate a UTF-8 PowerShell self-update script."""
     install_dir = Path(install_dir).resolve()
     if not install_dir.is_dir():
         raise UpdateError(f"目标安装目录不存在：{install_dir}")
     _check_dir_writable(install_dir)
+
+    if expected_sha256 is not None:
+        expected_sha = _clean_sha256(expected_sha256)
+        if not expected_sha:
+            raise UpdateError("缺少或格式无效的 SHA-256 摘要，已中止安装")
+        if compute_file_sha256(zip_path) != expected_sha:
+            raise UpdateError("SHA-256 校验不一致，已中止安装")
 
     root_prefix = validate_patch_zip(zip_path) if patch_mode else validate_portable_zip(zip_path)
     base_tmp = Path(staging_root) if staging_root is not None else (Path(tempfile.gettempdir()) / "tde_update")

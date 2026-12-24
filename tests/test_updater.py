@@ -1,7 +1,7 @@
 """Unit tests for tft_assistant.updater and QtUpdateDialog."""
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 from tft_assistant.updater import (
@@ -40,12 +40,36 @@ def _make_portable_zip(zip_path: Path, *, prefix: str = "TDE/", exe_bytes: bytes
     return compute_file_sha256(zip_path)
 
 
+class _FakeResponse:
+    def __init__(self, data: bytes = b"", *, status: int = 200, content_type: str = "application/zip", delay: float = 0.0):
+        self._stream = io.BytesIO(data)
+        self.status = status
+        self.headers = {"Content-Type": content_type, "Content-Length": str(len(data))}
+        self.delay = delay
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n: int = -1) -> bytes:
+        if self.delay:
+            time.sleep(self.delay)
+        return self._stream.read(n)
+
+
+def _url(req_or_url) -> str:
+    return getattr(req_or_url, "full_url", str(req_or_url))
+
+
 class UpdaterTests(unittest.TestCase):
     def test_build_download_candidates_adds_china_mirrors_for_github(self):
         info = {
             "download_urls": [
                 "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.2.0/TDE_Win64_Portable.zip",
                 "https://cdn.example.com/TDE_Win64_Portable.zip",
+                "http://insecure.example.com/TDE_Win64_Portable.zip",
             ]
         }
         cands = build_download_candidates(info)
@@ -56,6 +80,8 @@ class UpdaterTests(unittest.TestCase):
             "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.2.0/TDE_Win64_Portable.zip",
         )
         self.assertTrue(any("gh-proxy.com" in u for u in urls[2:]))
+        self.assertTrue(all(u.startswith("https://") for u in urls))
+        self.assertNotIn("http://insecure.example.com/TDE_Win64_Portable.zip", urls)
         self.assertEqual(len(urls), len(set(urls)))
 
     def test_fetch_latest_release_falls_back_to_manifest_when_github_fails(self):
@@ -120,39 +146,24 @@ class UpdaterTests(unittest.TestCase):
             _make_portable_zip(bad_zip, exe_bytes=b"TAMPERED_EXE")
             bad_bytes = bad_zip.read_bytes()
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, fmt, *args):
-                    pass
+            def fake_urlopen(req, timeout=None):
+                url = _url(req)
+                if url.endswith("/bad.zip"):
+                    return _FakeResponse(bad_bytes)
+                if url.endswith("/good.zip"):
+                    return _FakeResponse(good_bytes)
+                raise OSError("404 missing")
 
-                def do_GET(self):
-                    if self.path == "/bad.zip":
-                        self.send_response(200)
-                        self.send_header("Content-Length", str(len(bad_bytes)))
-                        self.end_headers()
-                        self.wfile.write(bad_bytes)
-                    elif self.path == "/good.zip":
-                        self.send_response(200)
-                        self.send_header("Content-Length", str(len(good_bytes)))
-                        self.end_headers()
-                        self.wfile.write(good_bytes)
-                    else:
-                        self.send_response(404)
-                        self.end_headers()
-
-            srv = HTTPServer(("127.0.0.1", 0), Handler)
-            port = srv.server_port
-            th = threading.Thread(target=srv.serve_forever, daemon=True)
-            th.start()
-            try:
-                info = {
-                    "sha256": good_sha,
-                    "size": len(good_bytes),
-                    "download_urls": [
-                        f"http://127.0.0.1:{port}/missing.zip",
-                        f"http://127.0.0.1:{port}/bad.zip",
-                        f"http://127.0.0.1:{port}/good.zip",
-                    ],
-                }
+            info = {
+                "sha256": good_sha,
+                "size": len(good_bytes),
+                "download_urls": [
+                    "https://mirror.example.test/missing.zip",
+                    "https://mirror.example.test/bad.zip",
+                    "https://mirror.example.test/good.zip",
+                ],
+            }
+            with patch("tft_assistant.updater.urllib.request.urlopen", side_effect=fake_urlopen):
                 dest = root / "downloaded.zip"
                 res = download_release_zip(info, dest, min_bytes=64)
                 self.assertEqual(res["sha256"], good_sha)
@@ -163,9 +174,69 @@ class UpdaterTests(unittest.TestCase):
                 ev.set()
                 with self.assertRaises(UpdateCancelledError):
                     download_release_zip(info, root / "cancelled.zip", cancel_event=ev, min_bytes=64)
-            finally:
-                srv.shutdown()
-                srv.server_close()
+
+    def test_download_rejects_missing_or_malformed_digest_before_network(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            urlopen = Mock()
+            with patch("tft_assistant.updater.urllib.request.urlopen", urlopen):
+                for sha in (None, "", "abc", "g" * 64, "a" * 63, "a" * 65):
+                    info = {
+                        "sha256": sha,
+                        "size": 100,
+                        "download_urls": ["https://mirror.example.test/good.zip"],
+                    }
+                    dest = root / f"missing-{sha}.zip"
+                    with self.assertRaises(UpdateError):
+                        download_release_zip(info, dest, min_bytes=1)
+                    self.assertFalse(dest.exists())
+            urlopen.assert_not_called()
+
+    def test_download_rejects_non_https_candidates(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(build_download_candidates({"download_urls": ["http://mirror.example.test/a.zip"]}), [])
+            urlopen = Mock()
+            info = {
+                "sha256": "a" * 64,
+                "size": 100,
+                "download_urls": ["http://mirror.example.test/a.zip"],
+            }
+            with patch("tft_assistant.updater.urllib.request.urlopen", urlopen):
+                with self.assertRaises(UpdateError):
+                    download_release_zip(info, root / "out.zip", min_bytes=1)
+            urlopen.assert_not_called()
+            self.assertFalse((root / "out.zip").exists())
+
+    def test_download_digest_mismatch_aborts_and_stage_checks_expected_digest(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "good.zip"
+            good_sha = _make_portable_zip(pkg)
+            pkg_bytes = pkg.read_bytes()
+            info = {
+                "sha256": "0" * 64,
+                "size": len(pkg_bytes),
+                "download_urls": ["https://mirror.example.test/good.zip"],
+            }
+            with patch("tft_assistant.updater.urllib.request.urlopen",
+                       side_effect=lambda req, timeout=None: _FakeResponse(pkg_bytes)):
+                dest = root / "out.zip"
+                with self.assertRaises(UpdateError):
+                    download_release_zip(info, dest, min_bytes=64)
+                self.assertFalse(dest.exists())
+                self.assertFalse(dest.with_name(dest.name + ".part").exists())
+
+            install = root / "install"
+            install.mkdir()
+            staging = root / "staging"
+            with self.assertRaises(UpdateError):
+                stage_and_build_updater_script(pkg, install, staging_root=staging, expected_sha256="0" * 64)
+            with self.assertRaises(UpdateError):
+                stage_and_build_updater_script(pkg, install, staging_root=staging, expected_sha256="bad")
+            self.assertFalse(staging.exists() and any(staging.iterdir()))
+            staged = stage_and_build_updater_script(pkg, install, staging_root=staging, expected_sha256=good_sha)
+            self.assertTrue(staged["script_path"].is_file())
 
     def test_updater_script_applies_update_and_preserves_user_config(self):
         with tempfile.TemporaryDirectory() as td:
@@ -319,49 +390,22 @@ class UpdaterTests(unittest.TestCase):
             pkg_bytes = pkg.read_bytes()
             pkg_sha = compute_file_sha256(pkg)
 
-            class RaceHandler(BaseHTTPRequestHandler):
-                def log_message(self, fmt, *args):
-                    pass
+            def fake_urlopen(req, timeout=None):
+                url = _url(req)
+                if url.endswith("/html_err.zip"):
+                    return _FakeResponse(b"<html>rate limited</html>", content_type="text/html")
+                if url.endswith("/slow.zip"):
+                    return _FakeResponse(pkg_bytes, delay=0.18)
+                if url.endswith("/fast.zip"):
+                    return _FakeResponse(pkg_bytes)
+                raise OSError("404 missing")
 
-                def do_GET(self):
-                    if self.path == "/html_err.zip":
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/html")
-                        self.end_headers()
-                        self.wfile.write(b"<html>rate limited</html>")
-                    elif self.path == "/slow.zip":
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/zip")
-                        self.send_header("Content-Length", str(len(pkg_bytes)))
-                        self.end_headers()
-                        # Trickle slowly so low-speed failover triggers cleanly
-                        for off in range(0, len(pkg_bytes), 32768):
-                            time.sleep(0.18)
-                            try:
-                                self.wfile.write(pkg_bytes[off:off + 32768])
-                                self.wfile.flush()
-                            except OSError:
-                                break
-                    elif self.path == "/fast.zip":
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/zip")
-                        self.send_header("Content-Length", str(len(pkg_bytes)))
-                        self.end_headers()
-                        self.wfile.write(pkg_bytes)
-                    else:
-                        self.send_response(404)
-                        self.end_headers()
-
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), RaceHandler)
-            port = srv.server_port
-            th = threading.Thread(target=srv.serve_forever, daemon=True)
-            th.start()
-            try:
-                cands = [
-                    ("坏节点", f"http://127.0.0.1:{port}/html_err.zip"),
-                    ("慢节点", f"http://127.0.0.1:{port}/slow.zip"),
-                    ("快节点", f"http://127.0.0.1:{port}/fast.zip"),
-                ]
+            cands = [
+                ("坏节点", "https://mirror.example.test/html_err.zip"),
+                ("慢节点", "https://mirror.example.test/slow.zip"),
+                ("快节点", "https://mirror.example.test/fast.zip"),
+            ]
+            with patch("tft_assistant.updater.urllib.request.urlopen", side_effect=fake_urlopen):
                 ranked = rank_download_candidates(cands, probe_timeout=2.0)
                 self.assertEqual(ranked[0][0], "快节点")
 
@@ -370,8 +414,8 @@ class UpdaterTests(unittest.TestCase):
                     "sha256": pkg_sha,
                     "size": len(pkg_bytes),
                     "download_urls": [
-                        f"http://127.0.0.1:{port}/slow.zip",
-                        f"http://127.0.0.1:{port}/fast.zip",
+                        "https://mirror.example.test/slow.zip",
+                        "https://mirror.example.test/fast.zip",
                     ],
                 }
                 dest = root / "out_patch.zip"
@@ -381,9 +425,6 @@ class UpdaterTests(unittest.TestCase):
                 )
                 self.assertEqual(res["sha256"], pkg_sha)
                 self.assertTrue(res["patch_mode"])
-            finally:
-                srv.shutdown()
-                srv.server_close()
 
 
 if __name__ == "__main__":

@@ -28,36 +28,137 @@ def turn(ai, cat, now, stage='4-2', **kw):
                      cat, [], 'placement', None, now=now)
 
 
-def test_proxy_file_and_override(monkeypatch, tmp_path):
+def _proxy_config(monkeypatch, tmp_path, env_proxy, file_text):
     monkeypatch.setattr(jev, 'DATA', tmp_path)
-    monkeypatch.delenv('TYPESAFE_API_PROXY', raising=False)
-    assert jev._connection().host == 'api.typesafe.ai'
-    (tmp_path / 'config').mkdir()
-    (tmp_path / 'config/jev-proxy.txt').write_text('http://localhost:7890\n', encoding='utf-8-sig')
-    conn = jev._connection()
-    assert (conn.host, conn.port) == ('localhost', 7890)
-    assert (conn._tunnel_host, conn._tunnel_port) == ('api.typesafe.ai', 443)
-    monkeypatch.setenv('TYPESAFE_API_PROXY', 'localhost:8080')
-    assert jev._connection().port == 8080
-    monkeypatch.setenv('TYPESAFE_API_PROXY', 'direct')
-    assert jev._connection().host == 'api.typesafe.ai'
-    monkeypatch.setenv('TYPESAFE_API_PROXY', 'socks5://localhost:1080')
-    with pytest.raises(ValueError):
-        jev._connection()
+    if file_text is not None:
+        (tmp_path / 'config').mkdir(exist_ok=True)
+        (tmp_path / 'config/jev-proxy.txt').write_text(file_text, encoding='utf-8-sig')
+    if env_proxy is None:
+        monkeypatch.delenv('TYPESAFE_API_PROXY', raising=False)
+    else:
+        monkeypatch.setenv('TYPESAFE_API_PROXY', env_proxy)
 
 
-def test_failed_proxy_never_retries_direct(monkeypatch):
+def _request_direction(monkeypatch):
     from unittest.mock import Mock
     monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
-    monkeypatch.setenv('TYPESAFE_API_PROXY', 'http://localhost:7890')
     factory = Mock()
-    factory.return_value.request.side_effect = OSError('tunnel failed')
+    response = Mock(status=200)
+    response.read.return_value = b'{}'
+    factory.return_value.getresponse.return_value = response
     monkeypatch.setattr(jev.http.client, 'HTTPSConnection', factory)
-    with pytest.raises(OSError):
+    return factory
+
+
+def _assert_direct(factory, conn):
+    factory.assert_called_once_with('api.typesafe.ai', timeout=4)
+    conn.set_tunnel.assert_not_called()
+    conn.request.assert_called_once()
+    assert conn._jev_uses_proxy is False
+
+
+def _assert_proxy(factory, conn, host, port):
+    factory.assert_called_once_with(host, port, timeout=4)
+    conn.set_tunnel.assert_called_once_with('api.typesafe.ai', 443)
+    conn.request.assert_called_once()
+    assert conn._jev_uses_proxy is True
+
+
+@pytest.mark.parametrize('env_proxy', [None, '', '   \t ', 'http://env-proxy:8080'])
+def test_request_connection_direction_and_blank_env_falls_back_to_file(monkeypatch, tmp_path, env_proxy):
+    _proxy_config(monkeypatch, tmp_path, env_proxy, 'http://file-proxy:7890\n')
+    factory = _request_direction(monkeypatch)
+    jev.request({})
+    expected = ('env-proxy', 8080) if env_proxy == 'http://env-proxy:8080' else ('file-proxy', 7890)
+    _assert_proxy(factory, factory.return_value, *expected)
+
+
+def test_request_explicit_direct_from_env_or_file(monkeypatch, tmp_path):
+    for env_proxy, file_text in (('direct', None), (None, 'direct\n'), ('  DiReCt  ', None)):
+        _proxy_config(monkeypatch, tmp_path, env_proxy, file_text)
+        factory = _request_direction(monkeypatch)
         jev.request({})
-    factory.assert_called_once_with('localhost', 7890, timeout=4)
-    factory.return_value.set_tunnel.assert_called_once_with('api.typesafe.ai', 443)
-    factory.return_value.close.assert_called_once()
+        _assert_direct(factory, factory.return_value)
+
+
+@pytest.mark.parametrize('env_proxy, file_text', [
+    (None, None),                 # no env, no file -> fail closed
+    (None, ''),                   # empty config file
+    (None, '  \n\t'),             # whitespace config file
+    ('', '   \n'),                # blank env + blank file
+    ('socks5://localhost:1080', 'http://localhost:7890'),  # invalid env does not fall back
+    (None, 'socks5://localhost:1080'),                      # invalid file
+    (None, 'http://user@localhost:7890'),
+])
+def test_missing_empty_or_invalid_proxy_fails_closed(monkeypatch, tmp_path, env_proxy, file_text):
+    _proxy_config(monkeypatch, tmp_path, env_proxy, file_text)
+    factory = _request_direction(monkeypatch)
+    with pytest.raises(jev.JevProxyConfigError):
+        jev.request({})
+    factory.assert_not_called()
+
+
+def test_failed_proxy_never_retries_direct(monkeypatch, tmp_path):
+    _proxy_config(monkeypatch, tmp_path, 'http://localhost:7890', None)
+    factory = _request_direction(monkeypatch)
+    conn = factory.return_value
+    conn.request.side_effect = OSError('Tunnel connection failed: 403 Forbidden')
+    with pytest.raises(jev.JevProxyConnectionError) as exc_info:
+        jev.request({})
+    assert isinstance(exc_info.value, OSError)
+    _assert_proxy(factory, conn, 'localhost', 7890)
+    conn.close.assert_called_once()
+
+
+def test_proxy_rejection_is_distinct_from_server_rejection(monkeypatch):
+    def proxy_refused(body):
+        raise jev.JevProxyConnectionError('proxy refused CONNECT')
+
+    def server_refused(body):
+        raise ConnectionError(451)
+
+    proxy_ai = jev.Advisor(proxy_refused)
+    token = (proxy_ai.match, ('locked', '4-2'), 0.0)
+    proxy_ai._run(token, {}, {})
+    _, _, proxy_status, _, _ = proxy_ai.results.get_nowait()
+    assert proxy_status == 'proxy_error'
+
+    server_ai = jev.Advisor(server_refused)
+    token = (server_ai.match, ('locked', '4-2'), 0.0)
+    server_ai._run(token, {}, {})
+    _, _, server_status, _, _ = server_ai.results.get_nowait()
+    assert server_status == 'http_451'
+
+
+def test_proxy_config_error_stops_session_and_alerts(catalog, monkeypatch, tmp_path):
+    _proxy_config(monkeypatch, tmp_path, None, '\n')
+    monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
+    ai = jev.Advisor(jev.request)
+    assert not turn(ai, catalog, 0)
+    assert not turn(ai, catalog, 1)
+    assert ai.blocked is True
+    assert '代理' in ai.notice
+    assert ai.used == 1
+
+
+@pytest.mark.parametrize('code', [401, 403, 451])
+def test_auth_or_region_rejection_after_reset_still_blocks_late_response(catalog, code):
+    calls = []
+
+    def fail(body):
+        calls.append(body)
+        raise ConnectionError(code)
+
+    ai = jev.Advisor(fail)
+    assert not turn(ai, catalog, 0)
+    assert calls
+    ai.reset()
+    # The first response was queued after dispatch; reset changes self.match before it is drained.
+    assert not turn(ai, catalog, 60, '5-1')
+    assert ai.blocked is True
+    assert ai.notice
+    assert not turn(ai, catalog, 120, '5-2')
+    assert len(calls) == 1
 
 
 def test_default_off(monkeypatch):
@@ -68,6 +169,14 @@ def test_default_off(monkeypatch):
     assert jev.Advisor.configured() is None
     monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
     assert jev.Advisor.configured() is not None
+
+
+def test_plan_goal_is_single_allowlisted_field(catalog):
+    scan = dict(stage='4-2', gold=42, level=8)
+    for goal, expected in (('placement', '優先穩定進前四'), ('win', '優先爭取第一名'), ('top4', '優先爭取前四名')):
+        body, _ = jev.plan(scan, {'mode': 'locked'}, catalog, [], goal, None)
+        assert body['state']['goal'] == expected
+    assert jev.plan(scan, {'mode': 'locked'}, catalog, [], 'invalid', None) is None
 
 
 def test_verified_hud_and_roster(catalog):
@@ -182,6 +291,27 @@ def test_augments_ignore_hud_drift_and_reserve_late_calls(catalog):
     assert ai.used == 16
     turn(ai, catalog, 61, '5-1')
     assert ai.used == 17
+
+
+def test_advise_identity_and_budget_split_preserves_scheduling(catalog):
+    calls = []
+    ai = jev.Advisor(lambda body: calls.append(body) or answer())
+    scan = dict(stage='4-2', gold=42, level=8, roster_ids=['DA_19_Ahri'], inventory_items=['DA_InfinityEdge'])
+    assert not ai.advise(scan, {'mode': 'locked'}, catalog, [], 'placement', None, now=0)
+    assert ai.used == 1 and len(calls) == 1
+    # Same snapshot + same identity never re-sends.
+    assert not ai.advise(dict(scan), {'mode': 'locked'}, catalog, [], 'placement', None, now=60)
+    assert ai.used == 1
+    # A new roster/equipped identity after the cooldown is allowed.
+    changed = dict(scan, roster_ids=['DA_19_Ahri', 'DA_Garen19'])
+    assert not ai.advise(changed, {'mode': 'locked'}, catalog, [], 'placement', None, now=100)
+    assert ai.used == 2
+    # Per-stage budget caps stage 2 non-augment requests at 6.
+    ai.used = 6
+    ai.next_call = 0
+    ai.sent.clear()
+    assert not ai.advise(dict(stage='2-5', gold=50, level=6), {'mode': 'locked'}, catalog, [], 'placement', None, now=200)
+    assert ai.used == 6
 
 
 def test_shop_refresh_dedupe_and_expiry(catalog):
