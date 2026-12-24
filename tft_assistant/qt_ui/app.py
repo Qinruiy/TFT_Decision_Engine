@@ -219,6 +219,7 @@ class QtApp(QMainWindow):
         self.last_board_direction_top = None
         self.last_direction_result = None
         self.last_direction_sig = None
+        self._capture_protection_warning = ""
         self.scan_stabilizer = BoardScanStabilizer(
             remember_rageblade=session is not None, roster_ttl=150 if session else 0,
         )
@@ -790,7 +791,7 @@ class QtApp(QMainWindow):
         self.overlay_prefs = save_overlay_prefs(prefs)
 
     def _hide_unprotected_overlay(self, widget):
-        """Hide a live floating window whose display-affinity protection failed to apply."""
+        """Hide a floating window whose protection failed; return an error string when hiding fails."""
         try:
             if widget is self.overlay and hasattr(widget, "hide_overlay"):
                 widget.hide_overlay()
@@ -798,8 +799,15 @@ class QtApp(QMainWindow):
                 widget.hide_popup()
             elif hasattr(widget, "hide"):
                 widget.hide()
-        except Exception:
-            pass
+            if hasattr(widget, "visible"):
+                widget.visible = bool(widget.isVisible())
+        except Exception as exc:
+            debug.record("overlay.protection_hide_failed", error=type(exc).__name__, message=str(exc))
+            return f"{type(exc).__name__}: {exc}"
+        return None
+
+    def _set_capture_protection_warning(self, message: str):
+        self._capture_protection_warning = message or ""
 
     def set_recording_mode(self, enabled):
         self.recording_mode = bool(enabled)
@@ -814,23 +822,34 @@ class QtApp(QMainWindow):
         if self.shop_highlight:
             targets.append(("商店高亮框", self.shop_highlight))
         failed = []
+        hide_failed = []
         for label, widget in targets:
             if not apply_overlay_capture_visibility(widget, self.recording_mode):
                 failed.append(label)
                 if not self.recording_mode:
-                    self._hide_unprotected_overlay(widget)
+                    error = self._hide_unprotected_overlay(widget)
+                    if error:
+                        hide_failed.append(f"{label}（{error}）")
         self._persist_overlay_flags()
+        warning = ""
         if self.recording_mode:
             if failed:
-                self.set_status("已开启「录屏演示模式」，但部分窗口切换可捕获状态失败：" + "、".join(failed) + "。")
+                warning = "已开启「录屏演示模式」，但部分窗口切换可捕获状态失败：" + "、".join(failed) + "。"
             else:
-                self.set_status("已开启「录屏演示模式」：OBS / 录屏软件与截图工具现在可直接捕获悬浮窗、详情弹窗与商店高亮框。")
+                warning = "已开启「录屏演示模式」：OBS / 录屏软件与截图工具现在可直接捕获悬浮窗、详情弹窗与商店高亮框。"
         elif failed:
-            self.set_status("警告：防截屏保护恢复失败（" + "、".join(failed) + "），已隐藏未受保护的悬浮窗；请重启助手或检查系统权限。")
-            debug.record("overlay.capture_protection_restore_failed", failed=failed)
+            if hide_failed:
+                warning = ("警告：防截屏保护恢复失败（" + "、".join(failed) + "），且隐藏未受保护窗口失败（"
+                           + "、".join(hide_failed) + "）；请立即关闭助手或检查系统权限。")
+            else:
+                warning = "警告：防截屏保护恢复失败（" + "、".join(failed) + "），已隐藏未受保护的悬浮窗；请重启助手或检查系统权限。"
+            debug.record("overlay.capture_protection_restore_failed", failed=failed, hide_failed=hide_failed)
         else:
-            self.set_status("已关闭「录屏演示模式」：悬浮窗已恢复防截屏隐藏（WDA_EXCLUDEFROMCAPTURE）。")
-        debug.record("overlay.recording_mode_changed", enabled=self.recording_mode, failed=failed)
+            warning = "已关闭「录屏演示模式」：悬浮窗已恢复防截屏隐藏（WDA_EXCLUDEFROMCAPTURE）。"
+        setattr(self, "_capture_protection_warning", warning if failed else "")
+        self.set_status(warning)
+        debug.record("overlay.recording_mode_changed", enabled=self.recording_mode, failed=failed,
+                     hide_failed=hide_failed)
 
     def set_overlay_pref(self, key, enabled):
         val = bool(enabled)
@@ -864,7 +883,8 @@ class QtApp(QMainWindow):
         self._last_shop_fingerprint = None
         self._persist_overlay_flags()
         self.update_overlay()
-        self.set_status("已恢复全部商店高亮与提醒开关为默认设置。")
+        warning = getattr(self, "_capture_protection_warning", "")
+        self.set_status(warning or "已恢复全部商店高亮与提醒开关为默认设置。")
 
     def set_shop_highlight(self, enabled):
         self.shop_highlight_enabled = bool(enabled)
@@ -1607,7 +1627,8 @@ class QtApp(QMainWindow):
         if was_visible and self.overlay_enabled:
             self.overlay_manual_show = True
             self.update_overlay()
-        self.set_status("悬浮窗已恢复初始状态（已清空上一局盘面、海克斯与锁阵目标）。")
+        warning = getattr(self, "_capture_protection_warning", "")
+        self.set_status(warning or "悬浮窗已恢复初始状态（已清空上一局盘面、海克斯与锁阵目标）。")
 
     def clear_owned_augments(self):
         self.owned_augments.clear()
@@ -2387,6 +2408,13 @@ class QtApp(QMainWindow):
                     debug.record('jev.disabled', error=type(err).__name__)
                     self.jev = None
             self.overlay.update_structured(payload, should_show, catalog=self.ranking_catalog or self.catalog)
+            if should_show and not self.overlay.visible:
+                warning = "警告：悬浮窗防截屏保护未生效，已隐藏未受保护的悬浮窗；请检查系统权限或代理设置。"
+                self._set_capture_protection_warning(warning)
+                self.set_status(warning)
+                debug.record("overlay.capture_protection_show_failed")
+            elif self.overlay.visible and getattr(self, "_capture_protection_warning", ""):
+                self._set_capture_protection_warning("")
             if self.shop_highlight:
                 slots = list(payload.get("shop_highlight_slots") or []) if self.shop_highlight_enabled else []
                 if self.collab_shop_highlight and self.active_collab_units and self.last_board_scan:
@@ -2442,6 +2470,9 @@ class QtApp(QMainWindow):
             ql = self.hotkey_config.get("quick_lookup", "F7")
             self.set_status(f"已显示小建议悬浮窗（按 {ql} 可随时显/隐，切入游戏后自动置顶防闪烁）。")
             self.update_overlay()
+            warning = getattr(self, "_capture_protection_warning", "")
+            if warning and self.overlay and not self.overlay.visible:
+                self.set_status(warning)
         else:
             self.overlay_manual_show = False
             if self.overlay:
@@ -2465,6 +2496,10 @@ class QtApp(QMainWindow):
         if self.overlay.collapsed:
             self.overlay.toggle_collapsed()
         self.update_overlay()
+        warning = getattr(self, "_capture_protection_warning", "")
+        if warning and self.overlay and not self.overlay.visible:
+            self.set_status(warning)
+            return
         ql = self.hotkey_config.get("quick_lookup", "F7")
         self.set_status(f"已呼出小建议悬浮窗（再按 {ql} 隐藏）。")
 

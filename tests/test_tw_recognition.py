@@ -15,8 +15,8 @@ from tft_assistant.augment_pillar import _crop_glyph_square
 def scanner(monkeypatch):
     monkeypatch.setenv('TDE_TW', '1')
     catalog = DataStore().load()
-    from scripts.offline_assets import ensure_offline_assets
-    ensure_offline_assets(catalog)
+    from scripts.offline_assets import ensure_test_assets
+    ensure_test_assets(catalog)
     return FastBoardScanner(catalog)
 
 

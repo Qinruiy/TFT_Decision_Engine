@@ -1970,6 +1970,7 @@ class QtUpdateDialog(QDialog):
 
     def _render_release_info(self, info: dict | None):
         from ..updater import (
+            UpdateError,
             build_download_candidates,
             current_install_dir,
             is_frozen_portable,
@@ -1988,7 +1989,12 @@ class QtUpdateDialog(QDialog):
 
         tag = str(info.get("tag") or "")
         is_newer = bool(info.get("is_newer"))
-        plan = select_download_plan(info, current_install_dir() if is_frozen_portable() else None)
+        plan_error = ""
+        try:
+            plan = select_download_plan(info, current_install_dir() if is_frozen_portable() else None)
+        except UpdateError as exc:
+            plan_error = str(exc)
+            plan = {"kind": "invalid", "patch_mode": False, "info": info, "size": int(info.get("size") or 0)}
         size_b = int(plan.get("size") or info.get("size") or 0)
         if plan.get("patch_mode") and size_b > 0:
             size_txt = f" · 极速增量包约 {size_b / (1024 * 1024):.1f} MB"
@@ -2020,6 +2026,10 @@ class QtUpdateDialog(QDialog):
             self.install_btn.setEnabled(False)
             self.status_label.setStyleSheet(f"color: {MUTED_HEX}; font-size: 11.5px;")
             self.status_label.setText("当前为源码开发运行模式，请使用 git pull 更新，或打开下载页获取便携版。")
+        elif plan_error:
+            self.install_btn.setEnabled(False)
+            self.status_label.setStyleSheet(f"color: {WARN_HEX}; font-size: 11.5px;")
+            self.status_label.setText(plan_error)
         elif not has_dl:
             self.install_btn.setEnabled(False)
             self.status_label.setStyleSheet(f"color: {WARN_HEX}; font-size: 11.5px;")
@@ -2039,6 +2049,9 @@ class QtUpdateDialog(QDialog):
         import threading as _threading
         from ..updater import (
             UpdateCancelledError,
+            UpdateError,
+            UpdateIntegrityError,
+            UpdateNetworkError,
             current_install_dir,
             download_release_zip,
             select_download_plan,
@@ -2058,7 +2071,17 @@ class QtUpdateDialog(QDialog):
 
         info = dict(self._release_info)
         install_dir = current_install_dir()
-        plan = select_download_plan(info, install_dir)
+        try:
+            plan = select_download_plan(info, install_dir)
+        except UpdateError as exc:
+            self._busy = False
+            self.install_btn.setEnabled(False)
+            self.recheck_btn.setEnabled(True)
+            self.cancel_btn.setText("关闭")
+            self.progress_bar.hide()
+            self.status_label.setStyleSheet(f"color: {WARN_HEX}; font-size: 11.5px;")
+            self.status_label.setText(f"自动更新失败：{exc}（您也可以点击左下角手动下载更新）")
+            return
 
         def on_progress(dl_bytes, total_bytes, speed_bps, label):
             self._queue.put(("progress", dl_bytes, total_bytes, speed_bps, label))
@@ -2081,12 +2104,15 @@ class QtUpdateDialog(QDialog):
                     )
                 except UpdateCancelledError:
                     raise
-                except Exception:
+                except UpdateIntegrityError:
+                    # Digest/security/zip validation failure must abort completely (no fallback).
+                    raise
+                except UpdateNetworkError:
                     if not use_patch:
                         raise
-                    # Gracefully fall back to full portable zip if incremental patch fails!
+                    # Only transient network failures may fall back to the full portable zip.
                     use_patch = False
-                    self._queue.put(("progress", 0, int(info.get("size") or 0), 0.0, "增量包拉取失败，自动回退完整便携包..."))
+                    self._queue.put(("progress", 0, int(info.get("size") or 0), 0.0, "增量包网络拉取失败，自动回退完整便携包..."))
                     tmp_zip = Path(_tempfile.gettempdir()) / "tde_update" / f"TDE_{ver}.zip"
                     downloaded = download_release_zip(
                         info,
@@ -2095,11 +2121,11 @@ class QtUpdateDialog(QDialog):
                         cancel_event=self._cancel_event,
                         patch_mode=False,
                     )
-                verified_sha = downloaded.get("sha256") or ""
-                self._queue.put(("progress", 1, 1, 0.0, "校验通过，正在解压并准备重启更新..."))
+                verified_sha = str(downloaded.get("sha256") or "").strip().lower()
                 staged = stage_and_build_updater_script(
                     tmp_zip, install_dir, patch_mode=use_patch, expected_sha256=verified_sha,
                 )
+                self._queue.put(("progress", 1, 1, 0.0, "校验通过，正在准备重启更新..."))
                 self._queue.put(("ready", staged["script_path"]))
             except UpdateCancelledError:
                 self._queue.put(("cancelled",))

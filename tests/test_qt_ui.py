@@ -35,8 +35,8 @@ class QtSchemeBTests(unittest.TestCase):
     def setUpClass(cls):
         cls.qapp = _ensure_qapp()
         from tft_assistant.data import DataStore
-        from scripts.offline_assets import ensure_offline_assets
-        ensure_offline_assets(DataStore().load())
+        from scripts.offline_assets import ensure_test_assets
+        ensure_test_assets(DataStore().load())
         cls._daily_patch = patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False)
         cls._daily_patch.start()
 

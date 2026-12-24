@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image
 
 from .artifacts import is_artifact_item, is_component_item, is_radiant_item
-from .data import DATA
+from .data import assets_directory
 from .visual_attributes import item_directory
 
 
@@ -209,9 +209,9 @@ def locate_anvil_icon_row(image: Image.Image) -> list[tuple[tuple[int, int, int,
 class ArtifactAnvilRecognizer:
     """Pure 2D template matcher for S19 Armory modals (Artifact / Radiant / Completed / Component)."""
 
-    def __init__(self, catalog, item_root=DATA / "assets/items"):
+    def __init__(self, catalog, item_root=None):
         self.catalog = catalog
-        self.item_root = item_root
+        self.item_root = Path(item_root) if item_root is not None else assets_directory() / "items"
         self.templates: list[dict] = []
         self._mat: np.ndarray | None = None
         self._banks: dict[str, dict] = {}

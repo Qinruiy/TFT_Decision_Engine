@@ -45,7 +45,8 @@ jobs:
         id: offline_icons
         shell: pwsh
         run: |
-          python -B scripts/offline_assets.py
+          $fixtures = Join-Path $env:RUNNER_TEMP "tde-offline-assets"
+          python -B scripts/offline_assets.py --root $fixtures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run full unittest suite (offline)

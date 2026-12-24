@@ -34,12 +34,28 @@ def _proxy_setting():
         raise JevProxyConfigError(
             'TypeSafe proxy is not configured; set TYPESAFE_API_PROXY=direct to explicitly allow direct access'
         ) from None
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise JevProxyConfigError('Cannot read TypeSafe proxy config: ' + str(exc)) from exc
     value = text.strip()
     if not value:
         raise JevProxyConfigError('TypeSafe proxy config file is empty')
     return value, 'file'
+
+
+def _proxy_endpoint(proxy):
+    """Parse and validate the HTTP CONNECT proxy endpoint; every malformed value is a config error."""
+    raw = proxy if '://' in proxy else 'http://' + proxy
+    try:
+        url = urlsplit(raw)
+        port = url.port
+    except ValueError as exc:
+        raise JevProxyConfigError('Invalid TypeSafe HTTP proxy: ' + str(exc)) from exc
+    if (url.scheme != 'http' or not url.hostname or url.username is not None
+            or url.path not in ('', '/') or url.query or url.fragment
+            or port is not None and not 1 <= port <= 65535
+            or any(ch.isspace() for ch in url.hostname.strip())):
+        raise JevProxyConfigError('Invalid TypeSafe HTTP proxy')
+    return url.hostname, port or 80
 
 
 def _connection():
@@ -48,11 +64,8 @@ def _connection():
         conn = http.client.HTTPSConnection('api.typesafe.ai', timeout=4)
         conn._jev_uses_proxy = False
         return conn
-    url = urlsplit(proxy if '://' in proxy else 'http://' + proxy)
-    if (url.scheme != 'http' or not url.hostname or url.username is not None
-            or url.path not in ('', '/') or url.query or url.fragment or url.port == 0):
-        raise JevProxyConfigError('Invalid TypeSafe HTTP proxy')
-    conn = http.client.HTTPSConnection(url.hostname, url.port or 80, timeout=4)
+    host, port = _proxy_endpoint(proxy)
+    conn = http.client.HTTPSConnection(host, port, timeout=4)
     conn._jev_uses_proxy = True
     conn.set_tunnel('api.typesafe.ai', 443)
     return conn
@@ -66,13 +79,15 @@ def request(body):
     conn = _connection()
     uses_proxy = bool(getattr(conn, '_jev_uses_proxy', False))
     try:
-        try:
-            conn.request('POST', '/v1/systemone', json.dumps(body, ensure_ascii=False).encode(), headers)
-            response = conn.getresponse()
-        except OSError as exc:
-            if uses_proxy:
-                raise JevProxyConnectionError('TypeSafe proxy connection failed: ' + str(exc)) from exc
-            raise
+        if uses_proxy:
+            # Tunnel failures belong to the CONNECT/proxy stage only.
+            try:
+                conn.connect()
+            except (OSError, http.client.HTTPException) as exc:
+                raise JevProxyConnectionError('TypeSafe proxy CONNECT failed: ' + str(exc)) from exc
+        # After the tunnel is established, request/response timeouts are ordinary network errors.
+        conn.request('POST', '/v1/systemone', json.dumps(body, ensure_ascii=False).encode(), headers)
+        response = conn.getresponse()
         if response.status != 200:
             raise ConnectionError(response.status)
         return json.loads(response.read(65536))
@@ -360,16 +375,18 @@ class Advisor:
                                else 'Jev 授權失敗，已使用本機建議。')
             elif status == 'proxy_config':
                 self.blocked = True
-                self.notice = 'Jev 代理設定為空或無效，已停止雲端請求，請檢查代理設定。'
+                self.notice = 'Jev 代理配置／設定錯誤（空白、編碼或格式無效），已停止雲端請求，請檢查代理設定。'
             elif status == 'proxy_error':
                 self.notice = 'Jev 代理連線失敗，不會改走直連。'
-            if match is not self.match:
-                continue
-            fresh = key == self.current and now - started <= 6
+            stale = match is not self.match
+            fresh = (not stale) and key == self.current and now - started <= 6
+            # Always record diagnostics, including late rejections from a previous match.
             debug.record('jev.result', status=status, fresh=fresh, tokens=tokens, decisions=details,
-                         mode=key[0], stage=key[1],
+                         mode=key[0], stage=key[1], stale=stale,
                          elapsed_ms=round((now - started) * 1000))
-            if status not in ('ok', 'abstain'):
+            if stale:
+                continue
+            if status not in ('ok', 'abstain', 'proxy_config'):
                 self.backoff = now + 45
             if text and fresh:
                 self.visible = (key, text, now + (10 if key[0] == 'augments' else 25))

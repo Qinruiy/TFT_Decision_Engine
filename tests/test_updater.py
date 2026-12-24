@@ -14,8 +14,12 @@ from unittest.mock import Mock, patch
 import zipfile
 
 from tft_assistant.updater import (
+    TRUSTED_HOSTS,
+    TrustedRedirectHandler,
+    UntrustedSourceError,
     UpdateCancelledError,
     UpdateError,
+    UpdateIntegrityError,
     build_download_candidates,
     compute_file_sha256,
     compute_runtime_fingerprint,
@@ -63,18 +67,23 @@ def _url(req_or_url) -> str:
     return getattr(req_or_url, "full_url", str(req_or_url))
 
 
+def _patch_open(target, side_effect):
+    return patch("tft_assistant.updater._open_url", side_effect=side_effect)
+
+
 class UpdaterTests(unittest.TestCase):
     def test_build_download_candidates_adds_china_mirrors_for_github(self):
         info = {
             "download_urls": [
                 "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.2.0/TDE_Win64_Portable.zip",
-                "https://cdn.example.com/TDE_Win64_Portable.zip",
+                "https://cdn.jsdelivr.net/gh/Nekodake/TFT_Decision_Engine/TDE_Win64_Portable.zip",
                 "http://insecure.example.com/TDE_Win64_Portable.zip",
+                "https://evil.example.com/TDE_Win64_Portable.zip",
             ]
         }
         cands = build_download_candidates(info)
         urls = [u for _, u in cands]
-        self.assertEqual(urls[0], "https://cdn.example.com/TDE_Win64_Portable.zip")
+        self.assertEqual(urls[0], "https://cdn.jsdelivr.net/gh/Nekodake/TFT_Decision_Engine/TDE_Win64_Portable.zip")
         self.assertEqual(
             urls[1],
             "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.2.0/TDE_Win64_Portable.zip",
@@ -82,7 +91,9 @@ class UpdaterTests(unittest.TestCase):
         self.assertTrue(any("gh-proxy.com" in u for u in urls[2:]))
         self.assertTrue(all(u.startswith("https://") for u in urls))
         self.assertNotIn("http://insecure.example.com/TDE_Win64_Portable.zip", urls)
+        self.assertNotIn("https://evil.example.com/TDE_Win64_Portable.zip", urls)
         self.assertEqual(len(urls), len(set(urls)))
+        self.assertTrue(all(u.startswith("https://") and u.split("/")[2] in TRUSTED_HOSTS for u in urls))
 
     def test_fetch_latest_release_falls_back_to_manifest_when_github_fails(self):
         manifest_payload = {
@@ -142,14 +153,11 @@ class UpdaterTests(unittest.TestCase):
             good_sha = _make_portable_zip(good_zip)
             good_bytes = good_zip.read_bytes()
 
-            bad_zip = root / "server_bad.zip"
-            _make_portable_zip(bad_zip, exe_bytes=b"TAMPERED_EXE")
-            bad_bytes = bad_zip.read_bytes()
+            calls = []
 
             def fake_urlopen(req, timeout=None):
                 url = _url(req)
-                if url.endswith("/bad.zip"):
-                    return _FakeResponse(bad_bytes)
+                calls.append(url)
                 if url.endswith("/good.zip"):
                     return _FakeResponse(good_bytes)
                 raise OSError("404 missing")
@@ -158,16 +166,19 @@ class UpdaterTests(unittest.TestCase):
                 "sha256": good_sha,
                 "size": len(good_bytes),
                 "download_urls": [
-                    "https://mirror.example.test/missing.zip",
-                    "https://mirror.example.test/bad.zip",
-                    "https://mirror.example.test/good.zip",
+                    "https://cdn.jsdelivr.net/gh/test/missing.zip",
+                    "https://cdn.jsdelivr.net/gh/test/good.zip",
                 ],
             }
-            with patch("tft_assistant.updater.urllib.request.urlopen", side_effect=fake_urlopen):
+            with _patch_open("updater", fake_urlopen):
                 dest = root / "downloaded.zip"
-                res = download_release_zip(info, dest, min_bytes=64)
+                res = download_release_zip(info, dest, min_bytes=64, race=False)
                 self.assertEqual(res["sha256"], good_sha)
                 self.assertTrue(dest.is_file())
+                self.assertEqual(calls, [
+                    "https://cdn.jsdelivr.net/gh/test/missing.zip",
+                    "https://cdn.jsdelivr.net/gh/test/good.zip",
+                ])
 
                 # Verify cancellation raises UpdateCancelledError cleanly
                 ev = threading.Event()
@@ -179,34 +190,60 @@ class UpdaterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             urlopen = Mock()
-            with patch("tft_assistant.updater.urllib.request.urlopen", urlopen):
+            with _patch_open("updater", urlopen):
                 for sha in (None, "", "abc", "g" * 64, "a" * 63, "a" * 65):
                     info = {
                         "sha256": sha,
                         "size": 100,
-                        "download_urls": ["https://mirror.example.test/good.zip"],
+                        "download_urls": ["https://cdn.jsdelivr.net/gh/test/good.zip"],
                     }
                     dest = root / f"missing-{sha}.zip"
-                    with self.assertRaises(UpdateError):
+                    with self.assertRaises(UpdateIntegrityError):
                         download_release_zip(info, dest, min_bytes=1)
                     self.assertFalse(dest.exists())
             urlopen.assert_not_called()
 
-    def test_download_rejects_non_https_candidates(self):
+    def test_download_rejects_non_https_and_untrusted_candidates(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            self.assertEqual(build_download_candidates({"download_urls": ["http://mirror.example.test/a.zip"]}), [])
+            self.assertEqual(build_download_candidates({"download_urls": ["http://cdn.jsdelivr.net/gh/test/a.zip"]}), [])
+            self.assertEqual(build_download_candidates({"download_urls": ["https://evil.example.test/a.zip"]}), [])
+            self.assertEqual(build_download_candidates({"download_urls": ["https://cdn.jsdelivr.net:8443/gh/test/a.zip"]}), [])
+            self.assertEqual(build_download_candidates({"download_urls": ["https://user@cdn.jsdelivr.net/gh/test/a.zip"]}), [])
             urlopen = Mock()
             info = {
                 "sha256": "a" * 64,
                 "size": 100,
-                "download_urls": ["http://mirror.example.test/a.zip"],
+                "download_urls": ["http://cdn.jsdelivr.net/gh/test/a.zip"],
             }
-            with patch("tft_assistant.updater.urllib.request.urlopen", urlopen):
-                with self.assertRaises(UpdateError):
+            with _patch_open("updater", urlopen):
+                with self.assertRaises(UpdateIntegrityError):
                     download_release_zip(info, root / "out.zip", min_bytes=1)
             urlopen.assert_not_called()
             self.assertFalse((root / "out.zip").exists())
+
+    def test_untrusted_redirect_hops_are_rejected(self):
+        import urllib.request
+        handler = TrustedRedirectHandler(TRUSTED_HOSTS)
+        req = urllib.request.Request("https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1/TDE.zip")
+        for bad_url in (
+            "https://evil.example.com/TDE.zip",
+            "http://cdn.jsdelivr.net/gh/test/TDE.zip",
+            "https://cdn.jsdelivr.net:8443/gh/test/TDE.zip",
+            "https://user@cdn.jsdelivr.net/gh/test/TDE.zip",
+        ):
+            with self.subTest(bad_url=bad_url), self.assertRaises(UntrustedSourceError):
+                handler.redirect_request(req, None, 302, "Found", {}, bad_url)
+        redirected = handler.redirect_request(
+            req, None, 302, "Found", {},
+            "https://objects.githubusercontent.com/github-production-release-asset/TDE.zip",
+        )
+        self.assertEqual(redirected.full_url, "https://objects.githubusercontent.com/github-production-release-asset/TDE.zip")
+        from tft_assistant import updater
+        with self.assertRaises(UntrustedSourceError):
+            updater._open_url("https://evil.example.com/TDE.zip", timeout=1)
+        with self.assertRaises(UntrustedSourceError):
+            updater._open_url("http://github.com/TDE.zip", timeout=1)
 
     def test_download_digest_mismatch_aborts_and_stage_checks_expected_digest(self):
         with tempfile.TemporaryDirectory() as td:
@@ -214,29 +251,113 @@ class UpdaterTests(unittest.TestCase):
             pkg = root / "good.zip"
             good_sha = _make_portable_zip(pkg)
             pkg_bytes = pkg.read_bytes()
+            calls = []
+
+            def fake_open(req, timeout=None):
+                calls.append(_url(req))
+                return _FakeResponse(pkg_bytes)
+
             info = {
                 "sha256": "0" * 64,
                 "size": len(pkg_bytes),
-                "download_urls": ["https://mirror.example.test/good.zip"],
+                "download_urls": [
+                    "https://cdn.jsdelivr.net/gh/test/first.zip",
+                    "https://cdn.jsdelivr.net/gh/test/second.zip",
+                ],
             }
-            with patch("tft_assistant.updater.urllib.request.urlopen",
-                       side_effect=lambda req, timeout=None: _FakeResponse(pkg_bytes)):
+            with _patch_open("updater", fake_open):
                 dest = root / "out.zip"
-                with self.assertRaises(UpdateError):
-                    download_release_zip(info, dest, min_bytes=64)
+                with self.assertRaises(UpdateIntegrityError):
+                    download_release_zip(info, dest, min_bytes=64, race=False)
+                # Digest mismatch must abort globally instead of trying the next mirror.
+                self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/test/first.zip"])
                 self.assertFalse(dest.exists())
                 self.assertFalse(dest.with_name(dest.name + ".part").exists())
 
             install = root / "install"
             install.mkdir()
             staging = root / "staging"
-            with self.assertRaises(UpdateError):
+            # Missing digest is never allowed to skip validation.
+            with self.assertRaises(UpdateIntegrityError):
+                stage_and_build_updater_script(pkg, install, staging_root=staging)
+            with self.assertRaises(UpdateIntegrityError):
+                stage_and_build_updater_script(pkg, install, staging_root=staging, expected_sha256=None)
+            with self.assertRaises(UpdateIntegrityError):
                 stage_and_build_updater_script(pkg, install, staging_root=staging, expected_sha256="0" * 64)
-            with self.assertRaises(UpdateError):
+            with self.assertRaises(UpdateIntegrityError):
                 stage_and_build_updater_script(pkg, install, staging_root=staging, expected_sha256="bad")
             self.assertFalse(staging.exists() and any(staging.iterdir()))
             staged = stage_and_build_updater_script(pkg, install, staging_root=staging, expected_sha256=good_sha)
             self.assertTrue(staged["script_path"].is_file())
+
+    def test_select_download_plan_does_not_downgrade_invalid_patch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            install = root / "install"
+            (install / "_internal").mkdir(parents=True)
+            (install / "_internal" / "python312.dll").write_bytes(b"PY312_STUB")
+            rhash = compute_runtime_fingerprint(install)
+            self.assertTrue(rhash)
+            base = {
+                "tag": "v1.2.8", "version": "1.2.8", "size": 100, "sha256": "f" * 64,
+                "download_urls": ["https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.2.8/TDE_Win64_Portable.zip"],
+            }
+            for patch_meta in (
+                {"runtime_hash": rhash, "sha256": "bad", "download_urls": ["https://github.com/a/TDE_Patch.zip"]},
+                {"runtime_hash": rhash, "sha256": "a" * 64, "download_urls": []},
+            ):
+                with self.subTest(patch=patch_meta), self.assertRaises(UpdateIntegrityError):
+                    select_download_plan({**base, "patch": patch_meta}, install)
+
+    def test_untrusted_redirect_aborts_download_without_switching_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls = []
+
+            def fake_open(req, timeout=None):
+                calls.append(_url(req))
+                raise UntrustedSourceError("拒绝不受信任的重定向目标：https://evil.example/x")
+
+            info = {
+                "sha256": "a" * 64,
+                "size": 100,
+                "download_urls": [
+                    "https://cdn.jsdelivr.net/gh/test/one.zip",
+                    "https://cdn.jsdelivr.net/gh/test/two.zip",
+                ],
+            }
+            with _patch_open("updater", fake_open):
+                with self.assertRaises(UntrustedSourceError):
+                    download_release_zip(info, root / "out.zip", min_bytes=1, race=False)
+            self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/test/one.zip"])
+            self.assertFalse((root / "out.zip").exists())
+
+    def test_download_aborts_on_invalid_patch_zip_without_switching_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bad_patch = root / "bad_patch.zip"
+            with zipfile.ZipFile(bad_patch, "w") as zf:
+                zf.writestr("README.md", "missing TDE.exe")
+            bad_bytes = bad_patch.read_bytes()
+            bad_sha = compute_file_sha256(bad_patch)
+            calls = []
+
+            def fake_open(req, timeout=None):
+                calls.append(_url(req))
+                return _FakeResponse(bad_bytes)
+
+            info = {
+                "sha256": bad_sha,
+                "size": len(bad_bytes),
+                "download_urls": [
+                    "https://cdn.jsdelivr.net/gh/test/patch1.zip",
+                    "https://cdn.jsdelivr.net/gh/test/patch2.zip",
+                ],
+            }
+            with _patch_open("updater", fake_open):
+                with self.assertRaises(UpdateIntegrityError):
+                    download_release_zip(info, root / "out.zip", min_bytes=10, patch_mode=True, race=False)
+            self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/test/patch1.zip"])
 
     def test_updater_script_applies_update_and_preserves_user_config(self):
         with tempfile.TemporaryDirectory() as td:
@@ -252,7 +373,7 @@ class UpdaterTests(unittest.TestCase):
             (install / "data" / "logs" / "last.log").write_text("keep-me", encoding="utf-8")
 
             pkg = root / "update_v120.zip"
-            _make_portable_zip(pkg, exe_bytes=b"NEW_EXE_V120")
+            pkg_sha = _make_portable_zip(pkg, exe_bytes=b"NEW_EXE_V120")
 
             staged = stage_and_build_updater_script(
                 pkg,
@@ -260,6 +381,7 @@ class UpdaterTests(unittest.TestCase):
                 pid=999999,  # non-existent pid so wait_loop exits immediately
                 staging_root=root / "tmp_stage",
                 launch_exe=False,
+                expected_sha256=pkg_sha,
             )
             script = staged["script_path"]
             self.assertTrue(script.is_file())
@@ -364,7 +486,8 @@ class UpdaterTests(unittest.TestCase):
 
             # Execute real incremental patch script via launch_updater_script()
             staged = stage_and_build_updater_script(
-                patch_zip, install, pid=999999, staging_root=root / "stg", launch_exe=False, patch_mode=True,
+                patch_zip, install, pid=999999, staging_root=root / "stg", launch_exe=False,
+                patch_mode=True, expected_sha256=patch_sha,
             )
             rc = launch_updater_script(staged["script_path"]).wait(timeout=25)
             self.assertEqual(rc, 0)
@@ -380,6 +503,62 @@ class UpdaterTests(unittest.TestCase):
             plan_full = select_download_plan(info, install)
             self.assertFalse(plan_full["patch_mode"])
             self.assertEqual(plan_full["kind"], "full")
+
+    def test_update_dialog_integrity_failure_never_falls_back_ready_or_launches(self):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PySide6.QtWidgets import QApplication
+        from tft_assistant.qt_ui.dialogs import QtUpdateDialog
+
+        app = QApplication.instance() or QApplication([])
+        info = {
+            "tag": "v1.3.0", "version": "1.3.0", "is_newer": True,
+            "size": 1024, "sha256": "a" * 64,
+            "download_urls": ["https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.3.0/TDE_Win64_Portable.zip"],
+        }
+        plan = {
+            "kind": "patch", "patch_mode": True, "min_bytes": 1, "size": 1,
+            "info": {"tag": "v1.3.0", "version": "1.3.0", "size": 1, "sha256": "b" * 64,
+                     "download_urls": ["https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.3.0/TDE_Patch.zip"]},
+        }
+        for scenario in ("download_integrity", "stage_integrity"):
+            with self.subTest(scenario=scenario):
+                applied = Mock()
+                dlg = QtUpdateDialog(release_info=info, on_apply_and_quit=applied)
+                dlg._poll_timer.stop()
+                try:
+                    download = Mock()
+                    if scenario == "download_integrity":
+                        download.side_effect = UpdateIntegrityError("SHA-256 校验不一致，已中止更新")
+                        stage = Mock()
+                    else:
+                        download.return_value = {"path": Path("ignored.zip"), "sha256": "0" * 64}
+                        stage = Mock(side_effect=UpdateIntegrityError("SHA-256 校验不一致，已中止安装"))
+                    launch = Mock()
+                    with patch("tft_assistant.updater.current_install_dir", return_value=Path(tempfile.gettempdir())), \
+                         patch("tft_assistant.updater.select_download_plan", return_value=plan), \
+                         patch("tft_assistant.updater.download_release_zip", download), \
+                         patch("tft_assistant.updater.stage_and_build_updater_script", stage), \
+                         patch("tft_assistant.updater.launch_updater_script", launch):
+                        dlg._start_download()
+                        dlg._worker_thread.join(timeout=10)
+                        events = list(dlg._queue.queue)
+                        kinds = [ev[0] for ev in events]
+                        self.assertEqual(kinds.count("ready"), 0, kinds)
+                        self.assertIn("error", kinds)
+                        dlg._drain_events()
+                        self.assertNotIn("正在关闭旧版", dlg.status_label.text())
+                        self.assertIn("自动更新失败", dlg.status_label.text())
+                        self.assertEqual(download.call_count, 1)
+                        if scenario == "download_integrity":
+                            stage.assert_not_called()
+                        else:
+                            self.assertEqual(stage.call_count, 1)
+                        applied.assert_not_called()
+                        launch.assert_not_called()
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+                    app.processEvents()
 
     def test_concurrent_node_racing_and_low_speed_failover(self):
         with tempfile.TemporaryDirectory() as td:
@@ -401,11 +580,11 @@ class UpdaterTests(unittest.TestCase):
                 raise OSError("404 missing")
 
             cands = [
-                ("坏节点", "https://mirror.example.test/html_err.zip"),
-                ("慢节点", "https://mirror.example.test/slow.zip"),
-                ("快节点", "https://mirror.example.test/fast.zip"),
+                ("坏节点", "https://cdn.jsdelivr.net/gh/test/html_err.zip"),
+                ("慢节点", "https://cdn.jsdelivr.net/gh/test/slow.zip"),
+                ("快节点", "https://cdn.jsdelivr.net/gh/test/fast.zip"),
             ]
-            with patch("tft_assistant.updater.urllib.request.urlopen", side_effect=fake_urlopen):
+            with _patch_open("updater", fake_urlopen):
                 ranked = rank_download_candidates(cands, probe_timeout=2.0)
                 self.assertEqual(ranked[0][0], "快节点")
 
@@ -414,8 +593,8 @@ class UpdaterTests(unittest.TestCase):
                     "sha256": pkg_sha,
                     "size": len(pkg_bytes),
                     "download_urls": [
-                        "https://mirror.example.test/slow.zip",
-                        "https://mirror.example.test/fast.zip",
+                        "https://cdn.jsdelivr.net/gh/test/slow.zip",
+                        "https://cdn.jsdelivr.net/gh/test/fast.zip",
                     ],
                 }
                 dest = root / "out_patch.zip"

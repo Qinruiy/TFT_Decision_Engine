@@ -814,13 +814,13 @@ class QtDetailPopup(QWidget):
         finally:
             if needs_rebuild:
                 self.setUpdatesEnabled(True)
-        show_overlay_noactivate(self)
-        self.visible = True
+        shown = show_overlay_noactivate(self)
+        self.visible = bool(shown and self.isVisible())
 
     def hide_popup(self):
         if self.visible or self.isVisible():
             self.hide()
-        self.visible = False
+        self.visible = bool(self.isVisible())
 
 
 class QtAdviceOverlay(QWidget):
@@ -1236,16 +1236,21 @@ class QtAdviceOverlay(QWidget):
     def _set_visible(self, show):
         if show != self.visible:
             if show:
-                show_overlay_noactivate(self)
-                if self.detail_pinned:
+                shown = show_overlay_noactivate(self)
+                self.visible = bool(shown and self.isVisible())
+                if self.visible and self.detail_pinned:
                     detail = self._active_detail or self._default_detail
                     if detail:
                         self.detail_popup.show_for(None, self, detail, self._catalog, pinned=True)
+                if self.visible:
+                    debug.record("overlay.shown")
+                else:
+                    debug.record("overlay.show_blocked", reason="capture_protection_or_visibility")
             else:
                 self._hide_popup_now()
                 self.hide()
-            self.visible = show
-            debug.record("overlay.shown" if show else "overlay.hidden")
+                self.visible = bool(self.isVisible())
+                debug.record("overlay.hidden")
 
     def update(self, text, show):
         self._last_payload = None

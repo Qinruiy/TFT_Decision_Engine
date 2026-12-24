@@ -21,10 +21,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from .data import DATA, HTTP_HEADERS
+from .data import HTTP_HEADERS, assets_directory
 
 
-def augment_icon_directory(catalog, root=DATA / "assets/augments") -> Path:
+def augment_icon_directory(catalog, root=None) -> Path:
+    root = Path(root) if root is not None else assets_directory() / "augments"
     key = json.dumps([catalog.season, catalog.version, catalog.entities.get("augments") or {}], sort_keys=True)
     return Path(root) / hashlib.sha256(key.encode()).hexdigest()[:20]
 
@@ -46,8 +47,9 @@ def offered_matches(detected, choices, excluded=()):
     return matches
 
 
-def fetch_augment_icons(catalog, root=DATA / "assets/augments") -> int:
+def fetch_augment_icons(catalog, root=None) -> int:
     """Download and cache season-scoped 64x64 augment icon PNGs from Riot DataDragon."""
+    root = Path(root) if root is not None else assets_directory() / "augments"
     augments = catalog.entities.get("augments") or {}
     if not augments or not re.fullmatch(r"[0-9.]+", str(catalog.version or "")):
         return 0
@@ -274,9 +276,9 @@ def locate_pillar_icons(image: Image.Image, *, client_size=None) -> list[tuple[t
 class AugmentPillarRecognizer:
     """Fast local 2D template + tier-color recognizer for owned augments on the left pedestal."""
 
-    def __init__(self, catalog, icon_root=DATA / "assets/augments"):
+    def __init__(self, catalog, icon_root=None):
         self.catalog = catalog
-        self.icon_root = icon_root
+        self.icon_root = Path(icon_root) if icon_root is not None else assets_directory() / "augments"
         self.templates: list[dict] = []
         self._gray_mat: np.ndarray | None = None
         self._edge_mat: np.ndarray | None = None

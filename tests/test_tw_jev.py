@@ -1,5 +1,6 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -53,6 +54,7 @@ def _request_direction(monkeypatch):
 def _assert_direct(factory, conn):
     factory.assert_called_once_with('api.typesafe.ai', timeout=4)
     conn.set_tunnel.assert_not_called()
+    conn.connect.assert_not_called()
     conn.request.assert_called_once()
     assert conn._jev_uses_proxy is False
 
@@ -60,6 +62,7 @@ def _assert_direct(factory, conn):
 def _assert_proxy(factory, conn, host, port):
     factory.assert_called_once_with(host, port, timeout=4)
     conn.set_tunnel.assert_called_once_with('api.typesafe.ai', 443)
+    conn.connect.assert_called_once()
     conn.request.assert_called_once()
     assert conn._jev_uses_proxy is True
 
@@ -89,9 +92,26 @@ def test_request_explicit_direct_from_env_or_file(monkeypatch, tmp_path):
     ('socks5://localhost:1080', 'http://localhost:7890'),  # invalid env does not fall back
     (None, 'socks5://localhost:1080'),                      # invalid file
     (None, 'http://user@localhost:7890'),
+    ('http://localhost:99999', None),                        # out-of-range port
+    ('http://localhost:0', None),                            # zero port
+    ('http://localhost:abc', None),                          # non-numeric port
+    ('http://[::1', None),                                   # malformed IPv6 brackets
+    ('http://localhost:7890/extra', None),                   # path not allowed
+    ('https://localhost:7890', None),                        # only http CONNECT proxy
 ])
 def test_missing_empty_or_invalid_proxy_fails_closed(monkeypatch, tmp_path, env_proxy, file_text):
     _proxy_config(monkeypatch, tmp_path, env_proxy, file_text)
+    factory = _request_direction(monkeypatch)
+    with pytest.raises(jev.JevProxyConfigError):
+        jev.request({})
+    factory.assert_not_called()
+
+
+def test_invalid_encoding_proxy_config_is_config_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(jev, 'DATA', tmp_path)
+    (tmp_path / 'config').mkdir()
+    (tmp_path / 'config/jev-proxy.txt').write_bytes(b'\xff\xfe\x80invalid-utf8')
+    monkeypatch.delenv('TYPESAFE_API_PROXY', raising=False)
     factory = _request_direction(monkeypatch)
     with pytest.raises(jev.JevProxyConfigError):
         jev.request({})
@@ -102,11 +122,26 @@ def test_failed_proxy_never_retries_direct(monkeypatch, tmp_path):
     _proxy_config(monkeypatch, tmp_path, 'http://localhost:7890', None)
     factory = _request_direction(monkeypatch)
     conn = factory.return_value
-    conn.request.side_effect = OSError('Tunnel connection failed: 403 Forbidden')
+    conn.connect.side_effect = OSError('Tunnel connection failed: 403 Forbidden')
     with pytest.raises(jev.JevProxyConnectionError) as exc_info:
         jev.request({})
     assert isinstance(exc_info.value, OSError)
-    _assert_proxy(factory, conn, 'localhost', 7890)
+    factory.assert_called_once_with('localhost', 7890, timeout=4)
+    conn.set_tunnel.assert_called_once_with('api.typesafe.ai', 443)
+    conn.request.assert_not_called()
+    conn.close.assert_called_once()
+
+
+def test_post_tunnel_timeout_is_network_not_proxy_error(monkeypatch, tmp_path):
+    _proxy_config(monkeypatch, tmp_path, 'http://localhost:7890', None)
+    factory = _request_direction(monkeypatch)
+    conn = factory.return_value
+    conn.getresponse.side_effect = TimeoutError('read timed out')
+    with pytest.raises(TimeoutError) as exc_info:
+        jev.request({})
+    assert not isinstance(exc_info.value, jev.JevProxyConnectionError)
+    conn.connect.assert_called_once()
+    conn.request.assert_called_once()
     conn.close.assert_called_once()
 
 
@@ -130,15 +165,106 @@ def test_proxy_rejection_is_distinct_from_server_rejection(monkeypatch):
     assert server_status == 'http_451'
 
 
-def test_proxy_config_error_stops_session_and_alerts(catalog, monkeypatch, tmp_path):
-    _proxy_config(monkeypatch, tmp_path, None, '\n')
+@pytest.mark.parametrize('env_proxy, file_text, raw_bytes', [
+    (None, '\n', None),
+    ('http://localhost:99999', None, None),
+    ('http://[::1', None, None),
+    (None, None, b'\xff\xfe\x80invalid-utf8'),
+])
+def test_proxy_config_error_stops_session_and_alerts(catalog, monkeypatch, tmp_path, env_proxy, file_text, raw_bytes):
+    _proxy_config(monkeypatch, tmp_path, env_proxy, file_text)
+    if raw_bytes is not None:
+        (tmp_path / 'config').mkdir(exist_ok=True)
+        (tmp_path / 'config/jev-proxy.txt').write_bytes(raw_bytes)
+        monkeypatch.delenv('TYPESAFE_API_PROXY', raising=False)
     monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
+    calls = []
+    factory = _request_direction(monkeypatch)
     ai = jev.Advisor(jev.request)
     assert not turn(ai, catalog, 0)
     assert not turn(ai, catalog, 1)
     assert ai.blocked is True
     assert '代理' in ai.notice
+    assert ai.backoff == 2  # only dispatch cooldown; no 45s network backoff
     assert ai.used == 1
+    assert not turn(ai, catalog, 60, '5-1')
+    assert ai.used == 1
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize('code', [401, 403, 451])
+def test_proxied_http_rejection_blocks_same_session_and_still_alerts(catalog, monkeypatch, tmp_path, code):
+    _proxy_config(monkeypatch, tmp_path, 'http://localhost:7890', None)
+    monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
+    factory = Mock()
+    conn = factory.return_value
+    response = Mock(status=code)
+    response.read.return_value = b'{}'
+    conn.getresponse.return_value = response
+    monkeypatch.setattr(jev.http.client, 'HTTPSConnection', factory)
+    records = []
+    monkeypatch.setattr(jev.debug, 'record', lambda event, **kw: records.append((event, kw)))
+    ai = jev.Advisor(jev.request)
+    assert not turn(ai, catalog, 0)
+    assert not turn(ai, catalog, 1)
+    assert ai.blocked is True
+    assert ai.notice
+    assert ai.used == 1
+    assert any(event == 'jev.result' and kw.get('status') == f'http_{code}'
+               for event, kw in records)
+    assert not turn(ai, catalog, 60, '5-1')
+    assert factory.call_count == 1
+
+
+@pytest.mark.parametrize('code', [401, 403, 451])
+def test_proxied_rejection_after_reset_logs_and_blocks_late_response(catalog, monkeypatch, tmp_path, code):
+    _proxy_config(monkeypatch, tmp_path, 'http://localhost:7890', None)
+    monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
+    factory = Mock()
+    conn = factory.return_value
+    response = Mock(status=code)
+    response.read.return_value = b'{}'
+    conn.getresponse.return_value = response
+    monkeypatch.setattr(jev.http.client, 'HTTPSConnection', factory)
+    records = []
+    monkeypatch.setattr(jev.debug, 'record', lambda event, **kw: records.append((event, kw)))
+    ai = jev.Advisor(jev.request)
+    assert not turn(ai, catalog, 0)
+    ai.reset()
+    records.clear()
+    assert not turn(ai, catalog, 60, '5-1')
+    assert ai.blocked is True
+    assert ai.notice
+    assert any(event == 'jev.result' and kw.get('status') == f'http_{code}' and kw.get('stale') is True
+               for event, kw in records)
+    assert not turn(ai, catalog, 120, '5-2')
+    assert factory.call_count == 1
+
+
+def test_proxy_refusal_backs_off_without_permanent_block(catalog, monkeypatch, tmp_path):
+    _proxy_config(monkeypatch, tmp_path, 'http://localhost:7890', None)
+    monkeypatch.setenv('TYPESAFE_API_KEY', 'test')
+    factory = Mock()
+    conn = factory.return_value
+    conn.connect.side_effect = OSError('CONNECT refused')
+    response = Mock(status=200)
+    response.read.return_value = b'{}'
+    conn.getresponse.return_value = response
+    monkeypatch.setattr(jev.http.client, 'HTTPSConnection', factory)
+    ai = jev.Advisor(jev.request)
+    assert not turn(ai, catalog, 0)
+    assert not turn(ai, catalog, 1)
+    assert ai.blocked is False
+    assert '代理' in ai.notice
+    assert ai.backoff == 46
+    assert ai.used == 1
+    factory.assert_called_once()
+    # After the 45s backoff, another request is allowed and the proxy is retried.
+    conn.connect.side_effect = None
+    assert not turn(ai, catalog, 50, '5-1')
+    assert ai.used == 2
+    assert factory.call_count == 2
+    assert ai.blocked is False
 
 
 @pytest.mark.parametrize('code', [401, 403, 451])

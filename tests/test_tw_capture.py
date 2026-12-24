@@ -112,15 +112,224 @@ def test_recording_mode_restore_success_reports_restored_without_hiding(monkeypa
     shop.hide.assert_not_called()
 
 
-def test_show_overlay_noactivate_hides_when_capture_protection_fails(monkeypatch):
+class _FakeWidget:
+    def __init__(self, visible=False, hide_error=None):
+        self.visible = visible
+        self.excluded_from_capture = True
+        self.calls = []
+        self.hide_error = hide_error
+
+    def isVisible(self):
+        return self.visible
+
+    def setAttribute(self, *args):
+        self.calls.append(("setAttribute",))
+
+    def show(self):
+        self.visible = True
+        self.calls.append(("show",))
+
+    def hide(self):
+        self.calls.append(("hide",))
+        if self.hide_error:
+            raise self.hide_error
+        self.visible = False
+
+    def update(self):
+        self.calls.append(("update",))
+
+
+def test_show_overlay_noactivate_hides_before_show_when_capture_protection_fails(monkeypatch):
     from tft_assistant.qt_ui import theme
 
-    widget = Mock()
-    widget.isVisible.return_value = False
-    widget.excluded_from_capture = True
-    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    widget = _FakeWidget(visible=False)
+    monkeypatch.setattr(theme, "_overlay_platform_is_offscreen", lambda: False)
     monkeypatch.setattr(theme, "_OVERLAY_ALLOW_CAPTURE", False)
     monkeypatch.setattr(theme, "configure_overlay_win32", lambda target: (123, False))
-    theme.show_overlay_noactivate(widget)
-    widget.hide.assert_called_once()
+    assert theme.show_overlay_noactivate(widget) is False
+    assert ("hide",) in widget.calls
+    assert ("show",) not in widget.calls
+    assert widget.isVisible() is False
     assert widget.excluded_from_capture is False
+
+
+def test_show_overlay_noactivate_clicks_protection_before_showing(monkeypatch):
+    from tft_assistant.qt_ui import theme
+
+    order = []
+    widget = _FakeWidget(visible=False)
+
+    def configure(target):
+        order.append("protect")
+        return 123, True
+
+    def show():
+        order.append("show")
+        widget.visible = True
+
+    widget.show = show
+    monkeypatch.setattr(theme, "_overlay_platform_is_offscreen", lambda: False)
+    monkeypatch.setattr(theme, "_OVERLAY_ALLOW_CAPTURE", False)
+    monkeypatch.setattr(theme, "configure_overlay_win32", configure)
+    assert theme.show_overlay_noactivate(widget) is True
+    assert order == ["protect", "show"]
+    assert widget.visible is True
+    assert widget.excluded_from_capture is True
+
+
+def test_show_overlay_noactivate_propagates_hide_failure(monkeypatch):
+    from tft_assistant.qt_ui import theme
+
+    widget = _FakeWidget(visible=False, hide_error=RuntimeError("hide failed"))
+    monkeypatch.setattr(theme, "_overlay_platform_is_offscreen", lambda: False)
+    monkeypatch.setattr(theme, "_OVERLAY_ALLOW_CAPTURE", False)
+    monkeypatch.setattr(theme, "configure_overlay_win32", lambda target: (123, False))
+    with pytest.raises(RuntimeError, match="hide failed"):
+        theme.show_overlay_noactivate(widget)
+    assert ("show",) not in widget.calls
+
+
+def test_overlay_platform_detection_uses_qt_platform_not_env(monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from tft_assistant.qt_ui import theme
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("QT_QPA_PLATFORM", "windows" if app.platformName().lower() == "offscreen" else "offscreen")
+    assert theme._qt_platform_name() == (app.platformName() or "")
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "windows")
+    monkeypatch.setattr(theme, "_qt_platform_name", lambda: "offscreen")
+    assert theme._overlay_platform_is_offscreen() is True
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(theme, "_qt_platform_name", lambda: "windows")
+    assert theme._overlay_platform_is_offscreen() is False
+    widget = _FakeWidget(visible=False)
+    monkeypatch.setattr(theme, "_OVERLAY_ALLOW_CAPTURE", False)
+    monkeypatch.setattr(theme, "configure_overlay_win32", lambda target: (123, False))
+    assert theme.show_overlay_noactivate(widget) is False
+    assert ("show",) not in widget.calls and ("hide",) in widget.calls
+
+
+def test_recording_mode_hide_failure_is_reported_not_swallowed(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import app as app_module
+
+    statuses, records = [], []
+    overlay, detail, shop = Mock(), Mock(), Mock()
+    overlay.detail_popup = detail
+    detail.hide_popup.side_effect = RuntimeError("hide failed")
+    dummy = SimpleNamespace(
+        recording_mode=True, overlay_prefs={}, overlay=overlay, shop_highlight=shop,
+        _persist_overlay_flags=lambda: None, set_status=statuses.append,
+        _hide_unprotected_overlay=lambda widget: app_module.QtApp._hide_unprotected_overlay(dummy, widget),
+    )
+    monkeypatch.setattr(app_module, "set_overlay_allow_capture", lambda value: value)
+    monkeypatch.setattr(app_module.debug, "record", lambda *a, **kw: records.append((a, kw)))
+    monkeypatch.setattr(app_module, "apply_overlay_capture_visibility",
+                        lambda widget, allow: widget is not detail)
+    app_module.QtApp.set_recording_mode(dummy, False)
+    assert statuses and "警告" in statuses[-1]
+    assert "隐藏未受保护窗口失败" in statuses[-1] and "RuntimeError" in statuses[-1]
+    assert "已隐藏" not in statuses[-1]
+    events = [a[0] for a, _ in records]
+    assert "overlay.protection_hide_failed" in events
+    failure = next(kw for a, kw in records if a[0] == "overlay.capture_protection_restore_failed")
+    assert failure["failed"] == ["详情弹窗"]
+    assert failure["hide_failed"] and "详情弹窗" in failure["hide_failed"][0]
+
+
+def test_reset_overlay_prefs_does_not_overwrite_capture_failure_warning(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import app as app_module
+
+    statuses, records = [], []
+    overlay, detail, shop = Mock(), Mock(), Mock()
+    overlay.detail_popup = detail
+    dummy = SimpleNamespace(
+        recording_mode=True, overlay_prefs={}, overlay=overlay, shop_highlight=shop,
+        overlay_enabled=False, shop_highlight_enabled=True, shop_sound_enabled=True,
+        auto_board_scan=False, _last_shop_fingerprint=None,
+        _persist_overlay_flags=lambda: None, set_status=statuses.append,
+        auto_board_scan_changed=lambda enabled: statuses.append("auto scan changed"),
+        update_overlay=lambda: None,
+        _hide_unprotected_overlay=lambda widget: app_module.QtApp._hide_unprotected_overlay(dummy, widget),
+    )
+    monkeypatch.setattr(app_module, "set_overlay_allow_capture", lambda value: value)
+    monkeypatch.setattr(app_module.debug, "record", lambda *a, **kw: records.append((a, kw)))
+    dummy.set_recording_mode = lambda enabled: app_module.QtApp.set_recording_mode(dummy, enabled)
+    monkeypatch.setattr(app_module, "apply_overlay_capture_visibility",
+                        lambda widget, allow: widget is not detail)
+    app_module.QtApp.reset_overlay_prefs(dummy)
+    assert statuses[-1] == getattr(dummy, "_capture_protection_warning")
+    assert "警告" in statuses[-1] and "详情弹窗" in statuses[-1]
+    assert "已恢复全部商店高亮与提醒开关为默认设置" not in statuses
+
+
+def test_reset_overlay_to_initial_keeps_capture_failure_warning(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import app as app_module
+
+    statuses = []
+    dummy = SimpleNamespace(
+        overlay=None, overlay_enabled=False,
+        new_state=lambda: statuses.append("new state"),
+        update_overlay=lambda: None,
+        set_status=statuses.append,
+        _capture_protection_warning="警告：防截屏保护恢复失败（悬浮窗）",
+    )
+    app_module.QtApp.reset_overlay_to_initial(dummy)
+    assert statuses[-1] == dummy._capture_protection_warning
+    assert "警告" in statuses[-1]
+
+
+def test_overlay_set_visible_tracks_real_visibility_and_retries_after_failure(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import overlay as overlay_module
+
+    records = []
+    state = {"visible": False}
+    results = [False, True]
+
+    def fake_show(widget):
+        visible = results.pop(0)
+        state["visible"] = visible
+        return visible
+
+    def fake_hide():
+        state["visible"] = False
+
+    dummy = SimpleNamespace(
+        visible=False, detail_pinned=False, detail_popup=Mock(),
+        isVisible=lambda: state["visible"], hide=fake_hide, _hide_popup_now=lambda: None,
+    )
+    monkeypatch.setattr(overlay_module, "show_overlay_noactivate", fake_show)
+    monkeypatch.setattr(overlay_module.debug, "record", lambda event, **kw: records.append((event, kw)))
+    overlay_module.QtAdviceOverlay._set_visible(dummy, True)
+    assert dummy.visible is False
+    assert not any(event == "overlay.shown" for event, _ in records)
+    assert any(event == "overlay.show_blocked" for event, _ in records)
+    # Consecutive re-show after a failed protection attempt retries and only then marks visible.
+    overlay_module.QtAdviceOverlay._set_visible(dummy, True)
+    assert dummy.visible is True
+    assert sum(1 for event, _ in records if event == "overlay.shown") == 1
+
+
+def test_overlay_hide_failure_is_not_swallowed_and_visible_stays_true(monkeypatch):
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import overlay as overlay_module
+
+    dummy = SimpleNamespace(
+        visible=True, detail_pinned=False, detail_popup=Mock(),
+        isVisible=lambda: True, _hide_popup_now=lambda: None,
+        hide=Mock(side_effect=RuntimeError("hide failed")),
+    )
+    with pytest.raises(RuntimeError, match="hide failed"):
+        overlay_module.QtAdviceOverlay._set_visible(dummy, False)
+    assert dummy.visible is True
+
+    popup = SimpleNamespace(visible=True, isVisible=lambda: True,
+                            hide=Mock(side_effect=RuntimeError("popup hide failed")))
+    with pytest.raises(RuntimeError, match="popup hide failed"):
+        overlay_module.QtDetailPopup.hide_popup(popup)
+    assert popup.visible is True

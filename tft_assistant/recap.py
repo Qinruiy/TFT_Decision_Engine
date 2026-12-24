@@ -10,17 +10,19 @@ import numpy as np
 from PIL import Image
 
 from . import diagnostics as debug
-from .data import DATA, atomic_json
+from .data import assets_directory, atomic_json
 from .models import now
 from .unit_identity import reference_directory
 
 
-def special_directory(catalog, root=DATA / "assets" / "recap-special"):
+def special_directory(catalog, root=None):
+    root = Path(root) if root is not None else assets_directory() / "recap-special"
     signature = hashlib.sha256(f"{catalog.season}:{catalog.version}".encode()).hexdigest()[:20]
     return Path(root) / signature
 
 
-def save_special_portrait(catalog, image, name, provenance, root=DATA / "assets" / "recap-special"):
+def save_special_portrait(catalog, image, name, provenance, root=None):
+    root = Path(root) if root is not None else assets_directory() / "recap-special"
     """An explicit human-labelled icon, scoped to this season and asset version."""
     if not isinstance(name, str) or not name.strip() or len(name) > 60 or catalog.resolve(name, "champions"):
         raise ValueError("特殊单位名称无效，不能覆盖普通英雄头像")
@@ -173,14 +175,16 @@ def portrait_rows(image):
 
 
 class RecapRecognizer:
-    def __init__(self, catalog, portrait_root=DATA / "assets" / "champions", special_root=DATA / "assets" / "recap-special"):
+    def __init__(self, catalog, portrait_root=None, special_root=None):
         self.catalog = catalog
+        self.portrait_root = Path(portrait_root) if portrait_root is not None else assets_directory() / "champions"
+        self.special_root = Path(special_root) if special_root is not None else assets_directory() / "recap-special"
         self.templates = []
-        folder = reference_directory(catalog, portrait_root)
+        folder = reference_directory(catalog, self.portrait_root)
         for identifier, entry in catalog.entities["champions"].items():
             path = folder / (hashlib.sha256(identifier.encode()).hexdigest()[:20] + ".png")
             self._load(identifier, entry["name"], "champion", path)
-        folder = special_directory(catalog, special_root)
+        folder = special_directory(catalog, self.special_root)
         try:
             entries = json.loads((folder / "index.json").read_text(encoding="utf-8"))
             for key, entry in entries.items():

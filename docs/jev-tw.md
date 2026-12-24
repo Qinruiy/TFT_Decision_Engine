@@ -1,6 +1,6 @@
 # 台服 Jev 實驗性建議
 
-可在 data/config/jev-proxy.txt 填入單行 HTTP 代理位址，例如 http://127.0.0.1:7890。環境變數 TYPESAFE_API_PROXY 有非空白值時優先使用；未設定、空字串或全空白時會回退讀取設定檔，不會跳過有效的檔案設定。若環境變數與設定檔皆未設定、設定檔存在但為空或內容無效（含帳密、非 http 或格式錯誤），Jev 會停止送出請求並在介面告警，明確 fail-closed，不會隱式改走直連。需要直連時必須明確將 TYPESAFE_API_PROXY 或 data/config/jev-proxy.txt 設為 direct。僅支援無需帳密的 HTTP CONNECT 代理，保留 TLS 憑證驗證；代理拒絕或連線失敗不會改走直連，且會與服務端 401/403/451 拒絕分開記錄。設定只影響 Jev。
+可在 data/config/jev-proxy.txt 填入單行 HTTP 代理位址，例如 http://127.0.0.1:7890。環境變數 TYPESAFE_API_PROXY 有非空白值時優先使用；未設定、空字串或全空白時會回退讀取設定檔，不會跳過有效的檔案設定。若環境變數與設定檔皆未設定、設定檔存在但為空、無法以 UTF-8 解碼或內容無效（含帳密、非 http、非法端口、括號格式錯誤或其他格式錯誤），Jev 會立即停止送出請求並在介面告警，明確 fail-closed，不會隱式改走直連，也不會落入一般網路錯誤的退避重試。需要直連時必須明確將 TYPESAFE_API_PROXY 或 data/config/jev-proxy.txt 設為 direct。僅支援無需帳密的 HTTP CONNECT 代理，保留 TLS 憑證驗證；僅在建立 CONNECT 隧道階段失敗才歸類為代理連線失敗，隧道建立後的請求逾時屬於一般網路錯誤；兩者都不會改走直連，且會與服務端 401/403/451 拒絕分開記錄。代理拒絕只暫停 45 秒退避、不會永久停用；服務端 401/403/451 跨局重置後遲到的回應仍會停用本次執行並記錄日誌。設定只影響 Jev。
 
 一般啟動方式預設關閉 Jev。使用 TypeSafe 支援地區的服務時，請先在環境變數設定 TYPESAFE_API_KEY，關閉舊助手，再執行 start-tw-jev.cmd。請勿將金鑰寫入啟動檔。也可以設定 TDE_JEV=1 後執行 start-tw.cmd。設為 0 並重新啟動即可關閉。
 

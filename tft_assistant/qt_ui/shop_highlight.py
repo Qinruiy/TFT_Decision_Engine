@@ -243,10 +243,13 @@ class QtShopHighlightOverlay(QWidget):
             self._last_geom = geom
             self._last_slots_sig = slots_sig
             self.setGeometry(lx, ly, lw, lh)
-            show_overlay_noactivate(self)
+            shown = show_overlay_noactivate(self)
+            self.visible = bool(shown and self.isVisible())
+            if not self.visible:
+                debug.record("shop_highlight.show_blocked", reason="capture_protection_or_visibility")
+                return
             _set_window_physical_rect(self, strip_x, strip_y, strip_w, strip_h)
             _make_click_through(self)
-            self.visible = True
             self.update()
             debug.record("shop_highlight.shown", slots=[s.get("name") or s.get("id") for s in slots],
                          styles=[s.get("style") or ("priority" if s.get("priority") else "core") for s in slots],

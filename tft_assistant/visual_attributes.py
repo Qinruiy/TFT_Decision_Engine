@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from .data import DATA, HTTP_HEADERS
+from .data import HTTP_HEADERS, assets_directory
 
 
 def is_consumable(identifier):
@@ -34,7 +34,8 @@ def base_item_id(identifier):
     return text
 
 
-def item_directory(catalog, root=DATA / "assets/items"):
+def item_directory(catalog, root=None):
+    root = Path(root) if root is not None else assets_directory() / "items"
     # Keep cache directory hash stable when local supplemental emblems are merged into catalog.entities["items"].
     base_items = {
         k: v for k, v in (catalog.entities.get("items") or {}).items()
@@ -44,7 +45,8 @@ def item_directory(catalog, root=DATA / "assets/items"):
     return Path(root) / hashlib.sha256(key.encode()).hexdigest()[:20]
 
 
-def fetch_items(catalog, root=DATA / "assets/items"):
+def fetch_items(catalog, root=None):
+    root = Path(root) if root is not None else assets_directory() / "items"
     folder = item_directory(catalog, root)
     folder.mkdir(parents=True, exist_ok=True)
     def fetch(pair):
@@ -118,10 +120,11 @@ def read_recap_stars(image, box):
 
 
 class ItemIcons:
-    def __init__(self, catalog, root=DATA / "assets/items"):
+    def __init__(self, catalog, root=None):
         self.catalog = catalog
+        self.root = Path(root) if root is not None else assets_directory() / "items"
         self.templates = []
-        folder = item_directory(catalog, root)
+        folder = item_directory(catalog, self.root)
         for identifier in catalog.entities["items"]:
             path = folder / (hashlib.sha256(identifier.encode()).hexdigest()[:20] + ".png")
             try:

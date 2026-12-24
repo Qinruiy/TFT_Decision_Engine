@@ -28,8 +28,8 @@ class MatchAuditRegressionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.catalog = DataStore().load()
-        from scripts.offline_assets import ensure_offline_assets
-        ensure_offline_assets(cls.catalog)
+        from scripts.offline_assets import ensure_test_assets
+        ensure_test_assets(cls.catalog)
         cls._daily_patch = patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False)
         cls._daily_patch.start()
 

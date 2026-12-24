@@ -11,18 +11,20 @@ import urllib.request
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import diagnostics as debug
-from .data import DATA
+from .data import assets_directory
 from .layout import unit_labels_error, unit_region_error
 
 
-def reference_directory(catalog, root=DATA / "assets" / "champions"):
+def reference_directory(catalog, root=None):
+    root = Path(root) if root is not None else assets_directory() / "champions"
     # A changed season, CDN version or icon list cannot reuse an old atlas.
     signature = json.dumps([catalog.season, catalog.version, catalog.entities["champions"]], sort_keys=True)
     return Path(root) / hashlib.sha256(signature.encode()).hexdigest()[:20]
 
 
-def fetch_portraits(catalog, root=DATA / "assets" / "champions"):
+def fetch_portraits(catalog, root=None):
     """Public Riot images only; never sends a screenshot or credential."""
+    root = Path(root) if root is not None else assets_directory() / "champions"
     folder = reference_directory(catalog, root)
     folder.mkdir(parents=True, exist_ok=True)
     def fetch(pair):
@@ -55,8 +57,9 @@ def fetch_portraits(catalog, root=DATA / "assets" / "champions"):
     return available
 
 
-def reference_atlas(catalog, root=DATA / "assets" / "champions"):
+def reference_atlas(catalog, root=None):
     """Read cached portraits. Never delay a live analysis on asset downloads."""
+    root = Path(root) if root is not None else assets_directory() / "champions"
     folder = reference_directory(catalog, root)
     entries = []
     for identifier, entry in sorted(catalog.entities["champions"].items()):

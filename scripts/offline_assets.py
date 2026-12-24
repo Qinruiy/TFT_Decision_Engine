@@ -1,16 +1,20 @@
 """Deterministically generate and validate local offline icon fixtures for tests.
 
 The generated PNGs are synthetic placeholders that exercise the real icon/template matching
-pipelines without any external DataDragon download. Production runtime still fetches the
-official Riot icons separately; this script only prepares the git-ignored data/assets cache
-used by the offline test suite and CI.
+pipelines without any external DataDragon download. They are ALWAYS written to an isolated
+test/temp directory (or an explicit --root), never to the production data/assets cache, so
+synthetic fixtures can never overwrite or block real Riot icon downloads.
 """
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
+import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 
 from PIL import Image, ImageDraw
 
@@ -31,6 +35,37 @@ _PALETTE = (
     (220, 90, 70), (80, 80, 90), (140, 120, 60), (240, 240, 248),
 )
 _GOLD = (245, 205, 70)
+_PRODUCTION_ASSETS_ROOT = (DATA / "assets").resolve()
+_SESSION_ROOT: Path | None = None
+_CREATED_ROOTS: list[Path] = []
+
+
+def _cleanup_roots():
+    for path in list(_CREATED_ROOTS):
+        shutil.rmtree(path, ignore_errors=True)
+    _CREATED_ROOTS.clear()
+
+
+atexit.register(_cleanup_roots)
+
+
+def offline_assets_root() -> Path:
+    """Return the test fixture root (env override or a fresh temp directory), never data/assets."""
+    global _SESSION_ROOT
+    env = os.environ.get("TDE_ASSETS_ROOT", "").strip()
+    if env:
+        return Path(env)
+    if _SESSION_ROOT is None:
+        _SESSION_ROOT = Path(tempfile.mkdtemp(prefix="tde-offline-assets-"))
+        _CREATED_ROOTS.append(_SESSION_ROOT)
+    return _SESSION_ROOT
+
+
+def _guard_not_production(root: Path) -> Path:
+    resolved = Path(root).resolve()
+    if resolved == _PRODUCTION_ASSETS_ROOT:
+        raise ValueError("offline fixtures must never be written into production data/assets")
+    return resolved
 
 
 def _seed_bytes(key: str, count: int) -> bytes:
@@ -89,8 +124,8 @@ def _valid_image(path: Path) -> bool:
 
 
 def ensure_offline_assets(catalog, root: Path | None = None, *, force: bool = False) -> dict:
-    """Create any missing deterministic fixture icons under `data/assets` without network access."""
-    base = Path(root) if root is not None else DATA / "assets"
+    """Create any missing deterministic fixture icons under an isolated root without network access."""
+    base = _guard_not_production(Path(root) if root is not None else offline_assets_root())
     summary = {}
     for kind, folder, identifiers in _asset_specs(catalog, base):
         folder.mkdir(parents=True, exist_ok=True)
@@ -107,7 +142,7 @@ def ensure_offline_assets(catalog, root: Path | None = None, *, force: bool = Fa
 
 def validate_offline_assets(catalog, root: Path | None = None) -> list[str]:
     """Return a list of missing/corrupt icon problems (empty means complete)."""
-    base = Path(root) if root is not None else DATA / "assets"
+    base = Path(root) if root is not None else offline_assets_root()
     failures = []
     for kind, folder, identifiers in _asset_specs(catalog, base):
         missing = [identifier for identifier in identifiers if not _valid_image(_icon_path(folder, identifier))]
@@ -116,9 +151,26 @@ def validate_offline_assets(catalog, root: Path | None = None) -> list[str]:
     return failures
 
 
+def ensure_test_assets(catalog, root: Path | None = None, *, force: bool = False) -> Path:
+    """Provision deterministic fixtures in a test-isolated directory and point readers at it.
+
+    Sets ``TDE_ASSETS_ROOT`` so both the generator and all production readers (item_directory,
+    reference_directory, augment_icon_directory, ItemIcons, RecapRecognizer, ...) resolve to
+    the same temporary test root. The production ``data/assets`` directory is never touched.
+    """
+    target = Path(root) if root is not None else offline_assets_root()
+    target = _guard_not_production(target)
+    os.environ["TDE_ASSETS_ROOT"] = str(target)
+    ensure_offline_assets(catalog, target, force=force)
+    failures = validate_offline_assets(catalog, target)
+    if failures:
+        raise RuntimeError("Offline test fixtures incomplete: " + "; ".join(failures))
+    return target
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=None, help="Icon cache root (default: data/assets)")
+    parser.add_argument("--root", type=Path, default=None, help="Isolated fixture root (default: temp dir)")
     parser.add_argument("--force", action="store_true", help="Regenerate all fixture icons")
     parser.add_argument("--validate-only", action="store_true", help="Only validate existing fixtures")
     args = parser.parse_args()

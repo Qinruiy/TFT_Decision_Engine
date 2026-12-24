@@ -12,8 +12,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 import uuid
 import zipfile
 
@@ -37,6 +38,22 @@ GITHUB_PROXY_PREFIXES = (
     ("国内加速节点 4", "https://gh.ddlc.top/"),
 )
 
+# Only these official / explicitly mirrored HTTPS hosts may serve manifests or update packages.
+# Every redirect hop is checked against the same allowlist before it is followed.
+TRUSTED_HOSTS = frozenset({
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "fastly.jsdelivr.net",
+    "cdn.jsdelivr.net",
+    "gh-proxy.com",
+    "ghfast.top",
+    "ghproxy.net",
+    "gh.ddlc.top",
+})
+
 # Subdirectories inside <install_dir>/data that hold user-authored state and must NEVER be overwritten.
 PRESERVED_DATA_DIRS = ("config", "logs", "recaps")
 
@@ -55,22 +72,66 @@ class UpdateCancelledError(UpdateError):
     """Raised when the user cancels an active update download."""
 
 
+class UpdateIntegrityError(UpdateError):
+    """Integrity/security validation failed; the whole update flow must abort (never switch source)."""
+
+
+class UpdateNetworkError(UpdateError):
+    """Transient network/download failure; trying another trusted mirror is allowed."""
+
+
+class UntrustedSourceError(UpdateIntegrityError):
+    """The initial URL or a redirect target is not HTTPS or not on the trusted host allowlist."""
+
+
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _trusted_https_url(url: str) -> bool:
-    """Only credential-free HTTPS URLs are allowed for downloads and probing."""
+def _trusted_https_url(url: str, allowed_hosts=None) -> bool:
+    """Only credential-free HTTPS URLs on the trusted host allowlist are allowed."""
+    hosts = TRUSTED_HOSTS if allowed_hosts is None else allowed_hosts
     try:
         parts = urlsplit(str(url or "").strip())
+        port = parts.port
     except ValueError:
         return False
-    return (parts.scheme.lower() == "https" and bool(parts.hostname)
-            and parts.username is None and parts.password is None)
+    host = (parts.hostname or "").strip().lower()
+    return (parts.scheme.lower() == "https" and bool(host)
+            and host in hosts
+            and port in (None, 443)
+            and parts.username is None and parts.password is None
+            and not any(ch.isspace() for ch in host))
 
 
 def _clean_sha256(value) -> str:
     sha = str(value or "").strip().lower()
     return sha if _SHA256_RE.fullmatch(sha) else ""
+
+
+class TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every redirect hop against HTTPS + trusted host allowlist before following."""
+
+    def __init__(self, allowed_hosts=None):
+        super().__init__()
+        self.allowed_hosts = frozenset(TRUSTED_HOSTS if allowed_hosts is None else allowed_hosts)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urljoin(req.full_url, str(newurl or ""))
+        if not _trusted_https_url(target, self.allowed_hosts):
+            raise UntrustedSourceError(f"拒绝不受信任的重定向目标：{target}")
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _trusted_opener(allowed_hosts=None):
+    return urllib.request.build_opener(TrustedRedirectHandler(allowed_hosts))
+
+
+def _open_url(req_or_url, *, timeout: float, allowed_hosts=None):
+    """Open a trusted HTTPS URL while rejecting untrusted redirect hops."""
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    if not _trusted_https_url(url, allowed_hosts):
+        raise UntrustedSourceError(f"拒绝不受信任的下载来源：{url}")
+    return _trusted_opener(allowed_hosts).open(req_or_url, timeout=timeout)
 
 
 def is_frozen_portable() -> bool:
@@ -123,7 +184,7 @@ def _http_get_json(url: str, timeout: float = 4.0) -> dict | None:
                 "User-Agent": f"TDE/{APP_VERSION}",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_url(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
         data = json.loads(raw)
         return data if isinstance(data, dict) else None
@@ -368,23 +429,25 @@ def build_download_candidates(info: dict) -> list[tuple[str, str]]:
 
 
 def select_download_plan(info: dict, install_dir: Path | None = None) -> dict:
-    """Choose fast incremental patch (~8 MB) when local `_internal` ABI matches, else full portable zip."""
+    """Choose fast incremental patch (~8 MB) when local `_internal` ABI matches, else full portable zip.
+
+    If the local ABI matches a patch entry whose digest is missing/malformed, abort instead of
+    silently downgrading to the full package.
+    """
     patch = info.get("patch") if isinstance(info, dict) else None
-    if (
-        isinstance(patch, dict)
-        and patch.get("download_urls")
-        and patch.get("runtime_hash")
-        and patch.get("sha256")
-        and install_dir is not None
-    ):
+    if isinstance(patch, dict) and patch.get("runtime_hash") and install_dir is not None:
         local_hash = compute_runtime_fingerprint(Path(install_dir))
         if local_hash and local_hash == str(patch["runtime_hash"]).strip().lower():
+            patch_sha = _clean_sha256(patch.get("sha256"))
+            patch_urls = [u for u in (patch.get("download_urls") or []) if isinstance(u, str) and u.strip()]
+            if not patch_sha or not patch_urls:
+                raise UpdateIntegrityError("增量补丁包缺少有效摘要或可信下载地址，已中止更新（禁止降级完整包）")
             patch_dl_info = {
                 "tag": info.get("tag"),
                 "version": info.get("version"),
                 "size": int(patch.get("size") or 0),
-                "sha256": str(patch["sha256"]).strip().lower(),
-                "download_urls": list(patch["download_urls"]),
+                "sha256": patch_sha,
+                "download_urls": patch_urls,
             }
             return {
                 "kind": "patch",
@@ -421,7 +484,7 @@ def _probe_download_candidate(
                 "Range": f"bytes=0-{probe_bytes - 1}",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_url(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200) or 200
             if status >= 400:
                 return False, 0.0, label, url
@@ -473,24 +536,24 @@ def _check_zip_common(zip_path: Path) -> set[str]:
         with zipfile.ZipFile(zip_path, "r") as zf:
             bad = zf.testzip()
             if bad is not None:
-                raise UpdateError(f"压缩包校验损坏：{bad}")
+                raise UpdateIntegrityError(f"压缩包校验损坏：{bad}")
             names = zf.namelist()
     except zipfile.BadZipFile as exc:
-        raise UpdateError("下载的文件不是有效的 ZIP 压缩包") from exc
+        raise UpdateIntegrityError("下载的文件不是有效的 ZIP 压缩包") from exc
     except OSError as exc:
-        raise UpdateError(f"无法读取压缩包：{exc}") from exc
+        raise UpdateIntegrityError(f"无法读取压缩包：{exc}") from exc
 
     if not names:
-        raise UpdateError("更新包为空")
+        raise UpdateIntegrityError("更新包为空")
 
     norm_names: set[str] = set()
     for raw_name in names:
         clean = raw_name.replace("\\", "/")
         if clean.startswith("/") or re.match(r"^[A-Za-z]:", clean):
-            raise UpdateError(f"更新包包含非法绝对路径：{raw_name}")
+            raise UpdateIntegrityError(f"更新包包含非法绝对路径：{raw_name}")
         parts = [p for p in clean.split("/") if p]
         if any(p == ".." for p in parts):
-            raise UpdateError(f"更新包包含非法路径跳转：{raw_name}")
+            raise UpdateIntegrityError(f"更新包包含非法路径跳转：{raw_name}")
         norm_names.add("/".join(parts))
     return norm_names
 
@@ -502,7 +565,7 @@ def validate_portable_zip(zip_path: Path) -> str:
         return "TDE"
     if "TDE.exe" in norm_names and any(n.startswith("_internal/") for n in norm_names):
         return ""
-    raise UpdateError("更新包结构不完整（缺少 TDE.exe 或 _internal 运行库）")
+    raise UpdateIntegrityError("更新包结构不完整（缺少 TDE.exe 或 _internal 运行库）")
 
 
 def validate_patch_zip(zip_path: Path) -> str:
@@ -512,7 +575,7 @@ def validate_patch_zip(zip_path: Path) -> str:
         return "TDE"
     if "TDE.exe" in norm_names:
         return ""
-    raise UpdateError("增量补丁包结构不完整（缺少 TDE.exe）")
+    raise UpdateIntegrityError("增量补丁包结构不完整（缺少 TDE.exe）")
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -542,11 +605,11 @@ def download_release_zip(
     """Download & verify portable or patch zip with concurrent node racing & low-speed auto-failover."""
     raw_sha = str(info.get("sha256") or "").strip().lower()
     if not _SHA256_RE.fullmatch(raw_sha):
-        raise UpdateError("缺少或格式无效的 SHA-256 摘要，已中止下载")
+        raise UpdateIntegrityError("缺少或格式无效的 SHA-256 摘要，已中止下载")
     expected_sha = raw_sha
     candidates = [c for c in build_download_candidates(info) if _trusted_https_url(c[1])]
     if not candidates:
-        raise UpdateError("该版本未提供可信的 HTTPS 更新包地址")
+        raise UpdateIntegrityError("该版本未提供可信的 HTTPS 更新包地址")
 
     expected_size = int(info.get("size") or 0)
     if race and len(candidates) >= 2:
@@ -567,9 +630,9 @@ def download_release_zip(
             progress_cb(0, expected_size, 0.0, f"正在连接 {label}...")
         try:
             if not _trusted_https_url(url):
-                raise UpdateError("拒绝非 HTTPS 下载来源")
+                raise UntrustedSourceError(f"拒绝不受信任的下载来源：{url}")
             req = urllib.request.Request(url, headers={"User-Agent": f"TDE/{APP_VERSION}"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open_url(req, timeout=timeout) as resp:
                 hdr_len = resp.headers.get("Content-Length")
                 total = int(hdr_len) if (hdr_len and hdr_len.isdigit()) else expected_size
                 hasher = hashlib.sha256()
@@ -601,17 +664,17 @@ def download_release_zip(
                             kb_s = avg_spd / 1024.0
                             if progress_cb:
                                 progress_cb(0, expected_size, 0.0, f"{label} 较慢（{kb_s:.0f} KB/s），自动切换下一个节点...")
-                            raise UpdateError(f"下载过慢（{kb_s:.0f} KB/s）")
+                            raise UpdateNetworkError(f"下载过慢（{kb_s:.0f} KB/s）")
                         if progress_cb and (now_t - last_emit >= 0.12 or (total and downloaded >= total)):
                             progress_cb(downloaded, total, avg_spd, f"正在从 {label} 下载...")
                             last_emit = now_t
 
             if downloaded < min_bytes:
-                raise UpdateError(f"下载体积过小（{downloaded} 字节），疑似无效响应")
+                raise UpdateNetworkError(f"下载体积过小（{downloaded} 字节），疑似无效响应")
 
             actual_sha = hasher.hexdigest().lower()
             if actual_sha != expected_sha:
-                raise UpdateError("SHA-256 校验不一致，已拒绝该镜像包")
+                raise UpdateIntegrityError("SHA-256 校验不一致，已中止更新")
 
             if progress_cb:
                 progress_cb(downloaded, max(total, downloaded), 0.0, "正在校验压缩包完整性...")
@@ -635,6 +698,14 @@ def download_release_zip(
                 except OSError:
                     pass
             raise
+        except UpdateIntegrityError:
+            # Integrity/security failures must abort the whole flow: never try another mirror.
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+            raise
         except Exception as exc:
             errors.append(f"{label}: {exc}")
             if part_path.exists():
@@ -644,7 +715,7 @@ def download_release_zip(
                     pass
 
     detail = "；".join(errors[-2:]) if errors else "未知网络错误"
-    raise UpdateError(f"所有下载源均失败（{detail}）")
+    raise UpdateNetworkError(f"所有下载源均失败（{detail}）")
 
 
 def _check_dir_writable(target_dir: Path) -> None:
@@ -674,16 +745,14 @@ def stage_and_build_updater_script(
 ) -> dict:
     """Safely extract full or incremental patch zip to staging and generate a UTF-8 PowerShell self-update script."""
     install_dir = Path(install_dir).resolve()
+    expected_sha = _clean_sha256(expected_sha256)
+    if not expected_sha:
+        raise UpdateIntegrityError("缺少或格式无效的 SHA-256 摘要，已中止安装")
     if not install_dir.is_dir():
         raise UpdateError(f"目标安装目录不存在：{install_dir}")
+    if compute_file_sha256(Path(zip_path)) != expected_sha:
+        raise UpdateIntegrityError("SHA-256 校验不一致，已中止安装")
     _check_dir_writable(install_dir)
-
-    if expected_sha256 is not None:
-        expected_sha = _clean_sha256(expected_sha256)
-        if not expected_sha:
-            raise UpdateError("缺少或格式无效的 SHA-256 摘要，已中止安装")
-        if compute_file_sha256(zip_path) != expected_sha:
-            raise UpdateError("SHA-256 校验不一致，已中止安装")
 
     root_prefix = validate_patch_zip(zip_path) if patch_mode else validate_portable_zip(zip_path)
     base_tmp = Path(staging_root) if staging_root is not None else (Path(tempfile.gettempdir()) / "tde_update")

@@ -38,6 +38,16 @@ SOURCES = {
 }
 
 
+def assets_directory() -> Path:
+    """Return the runtime icon cache directory.
+
+    Tests may redirect reads/writes to an isolated temp directory with TDE_ASSETS_ROOT so
+    synthetic fixtures never pollute or overwrite the production data/assets cache.
+    """
+    override = os.environ.get("TDE_ASSETS_ROOT", "").strip()
+    return Path(override) if override else DATA / "assets"
+
+
 def atomic_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")

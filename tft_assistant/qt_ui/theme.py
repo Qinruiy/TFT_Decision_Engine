@@ -5,7 +5,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPixmap
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPixmap
 from PySide6.QtWidgets import QWidget
 
 
@@ -394,29 +394,68 @@ def configure_overlay_win32(widget):
         return 0, False
 
 
-def show_overlay_noactivate(widget):
-    """Display a WA_TranslucentBackground overlay topmost via Qt + Win32 without stealing focus."""
-    if not widget.isVisible():
-        widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        widget.show()
+def _qt_platform_name() -> str:
+    """Return the actual Qt platform name (not merely the environment variable)."""
+    app = QGuiApplication.instance()
+    if app is not None:
+        try:
+            return str(app.platformName() or "")
+        except Exception:
+            return ""
+    return os.environ.get("QT_QPA_PLATFORM", "")
+
+
+def _overlay_platform_is_offscreen() -> bool:
+    name = _qt_platform_name().strip().lower()
+    return name == "offscreen" or name == "minimal"
+
+
+def _refresh_overlay_widget(widget) -> None:
+    try:
+        if hasattr(widget, "update"):
+            widget.update()
+        else:
+            QWidget.update(widget)
+    except Exception:
+        pass
+
+
+def show_overlay_noactivate(widget) -> bool:
+    """Display a WA_TranslucentBackground overlay topmost via Qt + Win32 without stealing focus.
+
+    On real windowing platforms capture protection is configured on the HWND *before* the
+    window is shown, so an unprotected overlay is never briefly exposed. Returns True only
+    when the window is actually shown (and protected when required).
+    """
+    if _overlay_platform_is_offscreen():
+        if not widget.isVisible():
+            widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            widget.show()
+        _refresh_overlay_widget(widget)
+        return True
     try:
         hwnd, excluded = configure_overlay_win32(widget)
         if hasattr(widget, "excluded_from_capture"):
             widget.excluded_from_capture = excluded
-        if (not _OVERLAY_ALLOW_CAPTURE and not excluded
-                and os.environ.get("QT_QPA_PLATFORM") != "offscreen"):
-            # Never leave an unprotected overlay visible when capture exclusion was requested.
-            # Headless offscreen tests have no real HWND/display and skip Win32 affinity checks.
+        if not hwnd or (not _OVERLAY_ALLOW_CAPTURE and not excluded):
+            # Protection failed before the window became visible; hide without swallowing hide errors.
             widget.hide()
-            return
-        user = ctypes.windll.user32
-        user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                                      ctypes.c_int, ctypes.c_int, wintypes.UINT]
-        # HWND_TOPMOST (-1), SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW
-        user.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+            return False
+        if not widget.isVisible():
+            widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            widget.show()
+        try:
+            user = ctypes.windll.user32
+            user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                          ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            # HWND_TOPMOST (-1), SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+            user.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+        except Exception:
+            pass
+        _refresh_overlay_widget(widget)
+        return bool(widget.isVisible())
     except Exception:
-        pass
-    QWidget.update(widget)
+        raise
 
 
 def detach_and_activate_topmost(widget):
