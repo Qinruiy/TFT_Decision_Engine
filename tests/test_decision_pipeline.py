@@ -165,12 +165,16 @@ class _HeldStatusConn:
         self.status = status
         self.source_address = None
         self.timeout = 4
+        self.sock = None
         self._jev_uses_proxy = False
         self.request_sent = threading.Event()
         self.release = threading.Event()
         self.request_calls = []
         self.closed = 0
         self._answer = None
+
+    def connect(self):
+        self.sock = Mock(name="direct_tls_sock")
 
     def request(self, method, path, payload, headers):
         self.request_calls.append((method, path, payload, headers))
@@ -186,6 +190,49 @@ class _HeldStatusConn:
         response = Mock(status=self.status)
         if self.status == 200:
             response.read.return_value = json.dumps(self._answer or {}).encode()
+        else:
+            response.read.return_value = b"{}"
+        return response
+
+    def close(self):
+        self.closed += 1
+
+
+
+class _ControlledDirectConn:
+    """Fake direct HTTPSConnection that pauses inside connect() before returning."""
+
+    def __init__(self, entered, release, status=200):
+        self._gate_entered = entered
+        self._gate_release = release
+        self.sock = None
+        self.source_address = None
+        self.timeout = 4
+        self._jev_uses_proxy = False
+        self.status = status
+        self.connect_calls = 0
+        self.request_calls = []
+        self.closed = 0
+        self._pending_answer = None
+
+    def connect(self):
+        self.connect_calls += 1
+        self._gate_entered.set()
+        if not self._gate_release.wait(5.0):
+            raise RuntimeError("test direct connect gate release timed out")
+        self.sock = Mock(name="direct_tls_sock")
+
+    def request(self, method, path, payload, headers):
+        self.request_calls.append((method, path, payload, headers))
+        body = json.loads(payload.decode("utf-8"))
+        answers = {key: {"type": "choice", "choice": "c0", "confidence": 0.95}
+                   for key in (body.get("questions") or {})}
+        self._pending_answer = {"answers": answers}
+
+    def getresponse(self):
+        response = Mock(status=self.status)
+        if self.status == 200:
+            response.read.return_value = json.dumps(self._pending_answer or {}).encode()
         else:
             response.read.return_value = b"{}"
         return response
@@ -1212,6 +1259,95 @@ class DecisionPipelineTests(unittest.TestCase):
                     for conn in conns:
                         if hasattr(conn, "_gate_release"):
                             conn._gate_release.set()
+
+    def test_direct_connect_handshake_pause_match_change_or_blocked_aborts_before_post(self):
+        from tft_assistant.qt_ui.app import QtApp
+
+        for scenario in ("pause", "match_change", "blocked"):
+            with self.subTest(scenario=scenario):
+                with tempfile.TemporaryDirectory(prefix=f"tde-direct-{scenario}-") as td:
+                    log = Path(td) / "TFT.log"
+                    log.write_bytes(_marker("Frontend", 5) + _marker("InGame", 10))
+                    tracker = SessionTracker(log)
+                    win = self._real_app(session=tracker, env={
+                        "TDE_TW": "1", "TDE_JEV": "1", "TDE_JEV_VISION": "0",
+                        "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct",
+                    })
+                    win.jev = jev.Advisor(jev.request)
+                    entered = threading.Event()
+                    release = threading.Event()
+                    conn = _ControlledDirectConn(entered, release, status=200)
+                    factory = Mock(return_value=conn)
+                    champions = list(self.catalog.entities["champions"])
+                    scan = {
+                        "stage": "4-2", "level": 8, "gold": 42,
+                        "roster_ids": [champions[0]], "equipped_items": [],
+                        "inventory_items": [], "traits": [], "recap_units": [],
+                        "shop_units": [None] * 5, "elapsed_ms": 80.0,
+                    }
+                    try:
+                        with patch.object(jev.http.client, "HTTPSConnection", factory), \
+                             patch.object(jev.debug, "record", lambda *a, **kw: None):
+                            win.overlay_manual_show = True
+                            win.last_board_scan = scan
+                            win.last_board_scan_time = time.monotonic()
+                            win.jev.observe(scan, None)
+                            win.update_overlay()
+                            self.assertTrue(entered.wait(3.0), "direct connect() did not block")
+                            self.assertEqual(conn.connect_calls, 1)
+                            self.assertEqual(factory.call_count, 1)
+                            self.assertEqual(win.jev.used, 1)
+                            self.assertTrue(win.jev.last_dispatched)
+                            self.assertEqual(conn.request_calls, [])
+                            self.assertEqual(conn.closed, 0)
+
+                            if scenario == "pause":
+                                with log.open("ab") as stream:
+                                    stream.write(_marker("EndOfGameSummary", 20))
+                                QtApp._poll_session(win)
+                                self.assertTrue(tracker.paused)
+                                self.assertTrue(win.jev.suspended)
+                            elif scenario == "match_change":
+                                with log.open("ab") as stream:
+                                    stream.write(_marker("EndOfGameSummary", 20)
+                                                 + _marker("Frontend", 26)
+                                                 + _marker("InGame", 32))
+                                QtApp._poll_session(win)
+                                self.assertFalse(tracker.paused)
+                                self.assertEqual(win.jev.used, 0)
+                                self.assertIsNone(win.jev.visible)
+                            else:
+                                win.jev.blocked = True
+                                win.jev.visible = None
+                            release.set()
+                            deadline = time.time() + 3.0
+                            while win.jev.results.empty() and time.time() < deadline:
+                                time.sleep(0.01)
+                            self.assertFalse(win.jev.results.empty())
+                            win.jev._drain(time.monotonic())
+                            self.assertEqual(conn.connect_calls, 1)
+                            self.assertEqual(conn.request_calls, [])
+                            self.assertEqual(conn.closed, 1)
+                            self.assertEqual(factory.call_count, 1)
+                            self.assertEqual(win.jev.used, 0)
+                            self.assertEqual(win.jev.sent, set())
+                            self.assertIsNone(win.jev.pending)
+                            self.assertIsNone(win.jev.visible)
+                            win.overlay_manual_show = True
+                            win.update_overlay()
+                            self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                            tips = [w for w in win.overlay.findChildren(type(win.overlay.hud_label))
+                                    if w.text().startswith("Jev ·")]
+                            self.assertEqual(tips, [])
+                            if scenario == "blocked":
+                                self.assertEqual(
+                                    win.jev.advise(scan, {"mode": "locked"}, self.catalog,
+                                                   [], "placement", None, now=time.monotonic()),
+                                    "")
+                                self.assertEqual(conn.request_calls, [])
+                    finally:
+                        release.set()
+                        self._close_app(win)
 
     def test_complete_data_tree_and_production_assets_unchanged(self):
         before = _snapshot_tree(DATA)

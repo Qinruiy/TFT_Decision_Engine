@@ -817,7 +817,10 @@ def request(body):
         if uses_proxy:
             _establish_tunnel(conn)
             _wrap_target_tls(conn)
-        # Re-check after proxy CONNECT / TLS handshake and immediately before POST body transmission.
+        elif getattr(conn, 'sock', None) is None:
+            # Direct path: explicitly establish TCP + TLS before re-checking task validity.
+            conn.connect()
+        # Re-check after proxy CONNECT / direct connect + TLS and immediately before POST body transmission.
         _ensure_active()
         # After tunnel + TLS are established, request/response timeouts are ordinary network errors.
         conn.request('POST', '/v1/systemone', json.dumps(canonical, ensure_ascii=False).encode(), headers)
