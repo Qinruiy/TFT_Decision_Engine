@@ -2502,14 +2502,13 @@ class QtApp(QMainWindow):
                     target = find_comp(cat, self.state.target_comp) if self.state.target_comp else None
                     self._sync_jev_memory(cat, last_scan)
                     memory = getattr(self, 'match_memory', None)
-                    used_before = getattr(jev, 'used', None)
                     tip = jev.advise(last_scan, payload, cat, self.owned_augments,
                                      self.quick_lookup.goal(), target,
                                      match_memory=memory)
-                    used_after = getattr(jev, 'used', None)
-                    if (type(used_before) is int and type(used_after) is int
-                            and used_after > used_before):
-                        jev_dispatched = True
+                    jev_dispatched = bool(getattr(jev, 'last_dispatched', False))
+                    if getattr(jev, 'blocked', False):
+                        tip = ''
+                        jev.visible = None
                     if tip and isinstance(memory, MatchMemory):
                         visible = getattr(jev, 'visible', None)
                         if (isinstance(visible, tuple) and len(visible) >= 2

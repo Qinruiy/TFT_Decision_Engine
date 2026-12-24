@@ -99,6 +99,101 @@ class _OverlayStub:
         self.visible = False
 
 
+class _ControlledProxyConn:
+    """Fake HTTPSConnection that can pause after proxy CONNECT/TLS before POST."""
+
+    def __init__(self, entered, release, status=200):
+        object.__setattr__(self, "_gate_entered", entered)
+        object.__setattr__(self, "_gate_release", release)
+        object.__setattr__(self, "_tunnelled", False)
+        object.__setattr__(self, "_tls_gate_done", False)
+        object.__setattr__(self, "sock", None)
+        object.__setattr__(self, "request_calls", [])
+        object.__setattr__(self, "closed", 0)
+        object.__setattr__(self, "_pending_answer", None)
+        object.__setattr__(self, "_request_body", None)
+        self.host = "api.typesafe.ai"
+        self.port = 7890
+        self.timeout = 4
+        self.source_address = None
+        self._jev_uses_proxy = True
+        self._tunnel_host = "api.typesafe.ai"
+        self.status = status
+        self._context = SimpleNamespace(
+            wrap_socket=lambda sock, server_hostname=None: Mock(name="tls_sock"))
+        self._create_connection = lambda *a, **k: Mock(name="tcp_sock")
+
+    def set_tunnel(self, *args, **kwargs):
+        self._tunnel_host = "api.typesafe.ai"
+
+    def _tunnel(self):
+        object.__setattr__(self, "_tunnelled", True)
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+        if (name == "sock" and getattr(self, "_tunnelled", False)
+                and not getattr(self, "_tls_gate_done", False)):
+            object.__setattr__(self, "_tls_gate_done", True)
+            self._gate_entered.set()
+            if not self._gate_release.wait(5.0):
+                raise RuntimeError("test TLS gate release timed out")
+
+    def request(self, method, path, payload, headers):
+        self.request_calls.append((method, path, payload, headers))
+        body = json.loads(payload.decode("utf-8"))
+        object.__setattr__(self, "_request_body", body)
+        answers = {key: {"type": "choice", "choice": "c0", "confidence": 0.95}
+                   for key in (body.get("questions") or {})}
+        object.__setattr__(self, "_pending_answer", {"answers": answers})
+
+    def getresponse(self):
+        response = Mock(status=self.status)
+        if self.status == 200:
+            response.read.return_value = json.dumps(self._pending_answer or {}).encode()
+        else:
+            response.read.return_value = b"{}"
+        return response
+
+    def close(self):
+        object.__setattr__(self, "closed", self.closed + 1)
+
+
+class _HeldStatusConn:
+    """Fake direct HTTPSConnection that holds the response until released."""
+
+    def __init__(self, status):
+        self.status = status
+        self.source_address = None
+        self.timeout = 4
+        self._jev_uses_proxy = False
+        self.request_sent = threading.Event()
+        self.release = threading.Event()
+        self.request_calls = []
+        self.closed = 0
+        self._answer = None
+
+    def request(self, method, path, payload, headers):
+        self.request_calls.append((method, path, payload, headers))
+        body = json.loads(payload.decode("utf-8"))
+        answers = {key: {"type": "choice", "choice": "c0", "confidence": 0.95}
+                   for key in (body.get("questions") or {})}
+        self._answer = {"answers": answers}
+        self.request_sent.set()
+        if not self.release.wait(5.0):
+            raise RuntimeError("test response release timed out")
+
+    def getresponse(self):
+        response = Mock(status=self.status)
+        if self.status == 200:
+            response.read.return_value = json.dumps(self._answer or {}).encode()
+        else:
+            response.read.return_value = b"{}"
+        return response
+
+    def close(self):
+        self.closed += 1
+
+
 @unittest.skipUnless((DATA / "current.json").exists(), "requires local S19 catalog")
 class DecisionPipelineTests(unittest.TestCase):
     @classmethod
@@ -232,6 +327,18 @@ class DecisionPipelineTests(unittest.TestCase):
         )
         self.assertFalse(stale.allowed)
         self.assertEqual(stale.reason, "scan_too_old")
+        huge_age = pipeline.decide_jev_trigger(
+            runtime_enabled=True, should_show=True, active=True, has_match=True,
+            live_scan_matches=True, scan_age=10 ** 400,
+        )
+        self.assertFalse(huge_age.allowed)
+        self.assertEqual(huge_age.reason, "scan_too_old")
+        bad_age = pipeline.decide_jev_trigger(
+            runtime_enabled=True, should_show=True, active=True, has_match=True,
+            live_scan_matches=True, scan_age="not-a-number",
+        )
+        self.assertFalse(bad_age.allowed)
+        self.assertEqual(bad_age.reason, "scan_too_old")
         allowed = pipeline.decide_jev_trigger(
             runtime_enabled=True, should_show=True, active=True, has_match=True,
             live_scan_matches=True, scan_age=2.0,
@@ -648,7 +755,15 @@ class DecisionPipelineTests(unittest.TestCase):
             (units, raw, {"fp": 1}, 1.0, gen, None),
             (units, raw, "bad-layout", 1.0, gen, None),
             (units, raw, None, -1.0, gen, None),
+            (units, raw, None, 10 ** 400, gen, None),
             (units, raw, None, "1.0", gen, None),
+            (units, raw, None, float("inf"), gen, None),
+            (units, raw, None, float("nan"), gen, None),
+            (units, raw, SimpleNamespace(shape=(10, 80)), 1.0, gen, None),
+            (units, raw, SimpleNamespace(shape=(10, 80), dtype=SimpleNamespace(kind="i")),
+             1.0, gen, None),
+            (units, raw, SimpleNamespace(shape=(10, 0), dtype=SimpleNamespace(kind="i")),
+             1.0, gen, None),
             (units, raw, None, 1.0, "9", None),
             (units, raw, None, 1.0, True, None),
             (units, raw, None, 1.0, gen, {"error": "bad"}),
@@ -797,6 +912,306 @@ class DecisionPipelineTests(unittest.TestCase):
             self.assertEqual(win._decision_pipeline.jev_dispatches, 0)
             factory.assert_not_called()
             self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+
+    def test_handshake_pause_or_block_aborts_before_post_and_closes_connection(self):
+        from tft_assistant.qt_ui.app import QtApp
+
+        for trigger in ("pause", "blocked"):
+            with self.subTest(trigger=trigger):
+                with tempfile.TemporaryDirectory(prefix=f"tde-handshake-{trigger}-") as td:
+                    log = Path(td) / "TFT.log"
+                    log.write_bytes(_marker("Frontend", 5) + _marker("InGame", 10))
+                    tracker = SessionTracker(log)
+                    win = self._real_app(session=tracker, env={
+                        "TDE_TW": "1", "TDE_JEV": "1", "TDE_JEV_VISION": "0",
+                        "TYPESAFE_API_KEY": "test",
+                        "TYPESAFE_API_PROXY": "http://localhost:7890",
+                    })
+                    win.jev = jev.Advisor(jev.request)
+                    entered = threading.Event()
+                    release = threading.Event()
+                    conn = _ControlledProxyConn(entered, release, status=200)
+                    factory = Mock(return_value=conn)
+                    champions = list(self.catalog.entities["champions"])
+                    scan = {
+                        "stage": "4-2", "level": 8, "gold": 42,
+                        "roster_ids": [champions[0]], "equipped_items": [],
+                        "inventory_items": [], "traits": [], "recap_units": [],
+                        "shop_units": [None] * 5, "elapsed_ms": 80.0,
+                    }
+                    try:
+                        with patch.object(jev.http.client, "HTTPSConnection", factory), \
+                             patch.object(jev.debug, "record", lambda *a, **kw: None):
+                            win.overlay_manual_show = True
+                            win.last_board_scan = scan
+                            win.last_board_scan_time = time.monotonic()
+                            win.jev.observe(scan, None)
+                            win.update_overlay()
+                            self.assertTrue(entered.wait(3.0), "did not reach post-TLS gate")
+                            self.assertEqual(win.jev.used, 1)
+                            self.assertTrue(win.jev.last_dispatched)
+                            self.assertEqual(conn.request_calls, [])
+                            self.assertEqual(conn.closed, 0)
+                            if trigger == "pause":
+                                with log.open("ab") as stream:
+                                    stream.write(_marker("EndOfGameSummary", 20))
+                                QtApp._poll_session(win)
+                                self.assertTrue(tracker.paused)
+                                self.assertTrue(win.jev.suspended)
+                            else:
+                                win.jev.blocked = True
+                                win.jev.visible = None
+                            release.set()
+                            deadline = time.time() + 3.0
+                            while win.jev.results.empty() and time.time() < deadline:
+                                time.sleep(0.01)
+                            self.assertFalse(win.jev.results.empty())
+                            win.jev._drain(time.monotonic())
+                            self.assertEqual(conn.request_calls, [])
+                            self.assertEqual(conn.closed, 1)
+                            self.assertEqual(factory.call_count, 1)
+                            self.assertEqual(win.jev.used, 0)
+                            self.assertEqual(win.jev.sent, set())
+                            self.assertIsNone(win.jev.pending)
+                            self.assertIsNone(win.jev.visible)
+                            win.overlay_manual_show = True
+                            win.update_overlay()
+                            self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                    finally:
+                        release.set()
+                        self._close_app(win)
+
+    def test_old_match_blocked_result_vs_new_success_both_orders(self):
+        from tft_assistant.qt_ui.app import QtApp
+
+        for status in (401, 403, 451):
+            for order in ("old_first", "success_first"):
+                with self.subTest(status=status, order=order):
+                    with tempfile.TemporaryDirectory(prefix="tde-blocked-order-") as td:
+                        log = Path(td) / "TFT.log"
+                        log.write_bytes(_marker("Frontend", 5) + _marker("InGame", 10))
+                        tracker = SessionTracker(log)
+                        win = self._real_app(session=tracker, env={
+                            "TDE_TW": "1", "TDE_JEV": "1", "TDE_JEV_VISION": "0",
+                            "TYPESAFE_API_KEY": "test", "TYPESAFE_API_PROXY": "direct",
+                        })
+                        win.jev = jev.Advisor(jev.request)
+                        statuses = iter((status, 200))
+                        conns = []
+
+                        def factory(*args, **kwargs):
+                            conn = _HeldStatusConn(next(statuses))
+                            conns.append(conn)
+                            return conn
+
+                        champions = list(self.catalog.entities["champions"])
+                        scan_a = {
+                            "stage": "4-2", "level": 8, "gold": 42,
+                            "roster_ids": [champions[0]], "equipped_items": [],
+                            "inventory_items": [], "traits": [], "recap_units": [],
+                            "shop_units": [None] * 5, "elapsed_ms": 80.0,
+                        }
+                        scan_b = {
+                            "stage": "5-1", "level": 8, "gold": 42,
+                            "roster_ids": [champions[2], champions[3]], "equipped_items": [],
+                            "inventory_items": [], "traits": [], "recap_units": [],
+                            "shop_units": [None] * 5, "elapsed_ms": 80.0,
+                        }
+                        try:
+                            with patch.object(jev.http.client, "HTTPSConnection", factory), \
+                                 patch.object(jev.debug, "record", lambda *a, **kw: None):
+                                win.overlay_manual_show = True
+                                win.last_board_scan = scan_a
+                                win.last_board_scan_time = time.monotonic()
+                                win.jev.observe(scan_a, None)
+                                win.update_overlay()
+                                self.assertEqual(len(conns), 1)
+                                self.assertTrue(conns[0].request_sent.wait(3.0))
+                                self.assertEqual(win.jev.used, 1)
+
+                                # New match B starts while old-match response is still in flight.
+                                with log.open("ab") as stream:
+                                    stream.write(_marker("EndOfGameSummary", 20)
+                                                 + _marker("Frontend", 26)
+                                                 + _marker("InGame", 32))
+                                QtApp._poll_session(win)
+                                self.assertFalse(tracker.paused)
+                                self.assertEqual(win.jev.used, 0)
+                                win.last_board_scan = scan_b
+                                win.last_board_scan_time = time.monotonic()
+                                win.jev.observe(scan_b, None)
+                                win.overlay_manual_show = True
+                                win.update_overlay()
+                                self.assertEqual(len(conns), 2)
+                                self.assertTrue(conns[1].request_sent.wait(3.0))
+                                self.assertTrue(win.jev.last_dispatched)
+                                self.assertEqual(win.jev.used, 1)
+
+                                if order == "old_first":
+                                    conns[0].release.set()
+                                    deadline = time.time() + 3.0
+                                    while win.jev.results.qsize() < 1 and time.time() < deadline:
+                                        time.sleep(0.01)
+                                    conns[1].release.set()
+                                    deadline = time.time() + 3.0
+                                    while win.jev.results.qsize() < 2 and time.time() < deadline:
+                                        time.sleep(0.01)
+                                    self.assertEqual(win.jev.results.qsize(), 2)
+                                    win.overlay_manual_show = True
+                                    win.update_overlay()
+                                    self.assertTrue(win.jev.blocked)
+                                    self.assertIsNone(win.jev.visible)
+                                    self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                                    tips = [w for w in win.overlay.findChildren(type(win.overlay.hud_label))
+                                            if w.text().startswith("Jev ·")]
+                                    self.assertEqual(tips, [])
+                                else:
+                                    conns[1].release.set()
+                                    deadline = time.time() + 3.0
+                                    while win.jev.results.qsize() < 1 and time.time() < deadline:
+                                        time.sleep(0.01)
+                                    win.overlay_manual_show = True
+                                    win.update_overlay()
+                                    self.assertFalse(win.jev.blocked)
+                                    self.assertTrue((win.overlay._last_payload or {}).get("jev_tip"))
+                                    conns[0].release.set()
+                                    deadline = time.time() + 3.0
+                                    while win.jev.results.qsize() < 1 and time.time() < deadline:
+                                        time.sleep(0.01)
+                                    win.overlay_manual_show = True
+                                    win.update_overlay()
+                                    self.assertTrue(win.jev.blocked)
+                                    self.assertIsNone(win.jev.visible)
+                                    self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                                    tips = [w for w in win.overlay.findChildren(type(win.overlay.hud_label))
+                                            if w.text().startswith("Jev ·")]
+                                    self.assertEqual(tips, [])
+                                self.assertEqual([len(c.request_calls) for c in conns], [1, 1])
+                                self.assertEqual([c.closed for c in conns], [1, 1])
+                                self.assertEqual(win.jev.used, 1)
+                        finally:
+                            for c in conns:
+                                c.release.set()
+                            self._close_app(win)
+
+    def test_quick_recovery_refund_does_not_overwrite_new_task_state(self):
+        champions = list(self.catalog.entities["champions"])
+        aug_ids = list(self.catalog.entities["augments"])[:3]
+        env = {
+            "QT_QPA_PLATFORM": "offscreen", "TDE_TW": "1",
+            "TDE_JEV_VISION": "0", "TYPESAFE_API_KEY": "test",
+            "TYPESAFE_API_PROXY": "http://localhost:7890",
+        }
+        for mode in ("augment", "normal"):
+            with self.subTest(mode=mode):
+                entered_a = threading.Event()
+                release_a = threading.Event()
+                conns = []
+
+                def factory(*args, **kwargs):
+                    idx = len(conns)
+                    if idx == 0:
+                        conn = _ControlledProxyConn(entered_a, release_a, status=200)
+                    else:
+                        release_b = threading.Event()
+                        release_b.set()
+                        conn = _ControlledProxyConn(threading.Event(), release_b, status=200)
+                    conns.append(conn)
+                    return conn
+
+                scan_a = {
+                    "stage": "4-2", "level": 8, "gold": 42,
+                    "roster_ids": [champions[0]], "equipped_items": [],
+                    "inventory_items": [], "traits": [], "recap_units": [],
+                    "shop_units": [None] * 5, "elapsed_ms": 80.0,
+                }
+                try:
+                    with patch.dict(os.environ, env), \
+                         patch.object(jev.http.client, "HTTPSConnection", factory), \
+                         patch.object(jev.debug, "record", lambda *a, **kw: None):
+                        catalog = DataStore().load()
+                        advisor = jev.Advisor(jev.request)
+                        advisor.advise(scan_a, {"mode": "locked"}, catalog, [],
+                                       "placement", None, now=10.0)
+                        self.assertTrue(advisor.last_dispatched)
+                        self.assertEqual(advisor.used, 1)
+                        key_a = next(iter(advisor.sent))
+                        self.assertTrue(entered_a.wait(3.0), "task A did not reach post-TLS gate")
+                        advisor.suspend("paused")
+                        self.assertTrue(advisor.suspended)
+                        self.assertEqual(advisor.used, 1)
+                        advisor.resume()
+                        self.assertFalse(advisor.suspended)
+
+                        if mode == "augment":
+                            scan_b = {
+                                "stage": "5-1", "level": 8, "gold": 42,
+                                "roster_ids": [champions[1]], "equipped_items": [],
+                                "inventory_items": [], "traits": [], "recap_units": [],
+                                "shop_units": [None] * 5, "elapsed_ms": 80.0,
+                            }
+                            advisor.advise(scan_b, {"mode": "augments",
+                                                    "items": [{"id": x} for x in aug_ids]},
+                                           catalog, [], "win", None, now=100.0)
+                            self.assertTrue(advisor.last_dispatched)
+                            self.assertEqual(advisor.used, 2)
+                            self.assertEqual(advisor.augment_calls.get("5-1"), 1)
+                            self.assertEqual(advisor.backoff, 102.0)
+                            deadline = time.time() + 3.0
+                            while advisor.results.qsize() < 1 and time.time() < deadline:
+                                time.sleep(0.01)
+                            self.assertEqual(advisor.results.qsize(), 1)
+                            key_b = next(iter(advisor.sent - {key_a}))
+                            release_a.set()
+                            deadline = time.time() + 3.0
+                            while advisor.results.qsize() < 2 and time.time() < deadline:
+                                time.sleep(0.01)
+                            self.assertEqual(advisor.results.qsize(), 2)
+                            self.assertEqual(advisor.used, 1)
+                            self.assertEqual(advisor.sent, {key_b})
+                            self.assertEqual(advisor.augment_calls.get("5-1"), 1)
+                            self.assertEqual(advisor.backoff, 102.0)
+                            self.assertEqual(advisor.next_call, 0)
+                        else:
+                            scan_b = {
+                                "stage": "5-1", "level": 8, "gold": 42,
+                                "roster_ids": [champions[0], champions[1]],
+                                "equipped_items": [], "inventory_items": [],
+                                "traits": [], "recap_units": [],
+                                "shop_units": [None] * 5, "elapsed_ms": 80.0,
+                            }
+                            advisor.advise(scan_b, {"mode": "locked"}, catalog, [],
+                                           "placement", None, now=200.0)
+                            self.assertTrue(advisor.last_dispatched)
+                            self.assertEqual(advisor.used, 2)
+                            self.assertEqual(advisor.next_call, 240.0)
+                            self.assertEqual(advisor.backoff, 202.0)
+                            event_b = advisor.last_event
+                            key_b = next(iter(advisor.sent - {key_a}))
+                            deadline = time.time() + 3.0
+                            while advisor.results.qsize() < 1 and time.time() < deadline:
+                                time.sleep(0.01)
+                            self.assertEqual(advisor.results.qsize(), 1)
+                            release_a.set()
+                            deadline = time.time() + 3.0
+                            while advisor.results.qsize() < 2 and time.time() < deadline:
+                                time.sleep(0.01)
+                            self.assertEqual(advisor.results.qsize(), 2)
+                            self.assertEqual(advisor.used, 1)
+                            self.assertEqual(advisor.sent, {key_b})
+                            self.assertEqual(advisor.next_call, 240.0)
+                            self.assertEqual(advisor.backoff, 202.0)
+                            self.assertEqual(advisor.last_event, event_b)
+                            self.assertEqual(advisor.augment_calls, {})
+                        self.assertEqual(conns[0].closed, 1)
+                        self.assertEqual(conns[0].request_calls, [])
+                        self.assertEqual(len(conns[1].request_calls), 1)
+                        self.assertEqual(conns[1].closed, 1)
+                finally:
+                    release_a.set()
+                    for conn in conns:
+                        if hasattr(conn, "_gate_release"):
+                            conn._gate_release.set()
 
     def test_complete_data_tree_and_production_assets_unchanged(self):
         before = _snapshot_tree(DATA)

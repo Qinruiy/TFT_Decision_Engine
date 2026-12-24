@@ -310,6 +310,28 @@ def decide_scan_interval(*, confirming=False, active_aug_session=None,
     return 5.0
 
 
+def _is_valid_shop_fingerprint(value):
+    """Accept only a real 2-D numeric numpy ndarray fingerprint (no duck-typed shape)."""
+    if value is None:
+        return False
+    cls = type(value)
+    if cls.__name__ != "ndarray" or cls.__module__.split(".")[0] != "numpy":
+        return False
+    shape = getattr(value, "shape", None)
+    if not isinstance(shape, tuple) or len(shape) != 2:
+        return False
+    if not all(type(dim) is int and dim > 0 for dim in shape):
+        return False
+    dtype = getattr(value, "dtype", None)
+    if dtype is None or getattr(dtype, "kind", None) not in ("i", "u", "f"):
+        return False
+    try:
+        size = int(value.size)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return size > 0
+
+
 def validate_shop_scan_result(item_tuple):
     """Validate a shop-OCR queue entry before it may touch fingerprint/board state.
 
@@ -332,7 +354,7 @@ def validate_shop_scan_result(item_tuple):
         return None
     try:
         elapsed_value = float(elapsed)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(elapsed_value) or elapsed_value < 0:
         return None
@@ -369,9 +391,7 @@ def validate_shop_scan_result(item_tuple):
             return None
         fingerprint = None
         layout = "pvp"
-    elif isinstance(fp_or_layout, (dict, int, bool, list, tuple)):
-        return None
-    elif hasattr(fp_or_layout, "shape"):
+    elif _is_valid_shop_fingerprint(fp_or_layout):
         fingerprint = fp_or_layout
         layout = "pvp"
     else:
@@ -697,7 +717,15 @@ class DecisionPipeline:
             return JevTriggerDecision(False, "no_match")
         if not live_scan_matches:
             return JevTriggerDecision(False, "stale_scan")
-        if scan_age is None or not (0 <= float(scan_age) < float(max_age)):
+        if scan_age is None:
+            return JevTriggerDecision(False, "scan_too_old")
+        try:
+            age_value = float(scan_age)
+            max_age_value = float(max_age)
+        except (TypeError, ValueError, OverflowError):
+            return JevTriggerDecision(False, "scan_too_old")
+        if (not math.isfinite(age_value) or not math.isfinite(max_age_value)
+                or not (0 <= age_value < max_age_value)):
             return JevTriggerDecision(False, "scan_too_old")
         self.mark_jev_trigger()
         self.jev_gate_hits += 1

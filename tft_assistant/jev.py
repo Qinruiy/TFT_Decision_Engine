@@ -817,6 +817,8 @@ def request(body):
         if uses_proxy:
             _establish_tunnel(conn)
             _wrap_target_tls(conn)
+        # Re-check after proxy CONNECT / TLS handshake and immediately before POST body transmission.
+        _ensure_active()
         # After tunnel + TLS are established, request/response timeouts are ordinary network errors.
         conn.request('POST', '/v1/systemone', json.dumps(canonical, ensure_ascii=False).encode(), headers)
         response = conn.getresponse()
@@ -1490,6 +1492,10 @@ class Advisor:
         self._generation = 0
         self._state_lock = _LOCK_FACTORY()
         self._reservations = {}
+        self._last_event_owner = None
+        self._next_call_owner = None
+        self._backoff_owner = None
+        self.last_dispatched = False
         self.reset()
 
     @classmethod
@@ -1525,6 +1531,10 @@ class Advisor:
         self.notice = ''
         self.live = self.review = self.last_crop_key = None
         self.backoff = 0
+        self._last_event_owner = None
+        self._next_call_owner = None
+        self._backoff_owner = None
+        self.last_dispatched = False
 
     def suspend(self, reason='paused'):
         """Invalidate pending/visible work when the session pauses or becomes uncertain.
@@ -1558,22 +1568,34 @@ class Advisor:
         return True
 
     def _refund_locked(self, res):
+        """Undo only this task's own quota increment, at most once.
+
+        No stale snapshot is restored: stage counters are decremented by this
+        task's delta, and cooldown/backoff/event fields are cleared only when
+        this task still owns them (never clobbering concurrent newer tasks).
+        """
         if res.get('refunded'):
             return
         res['refunded'] = True
+        owner = res.get('owner')
         if res.get('mode') == 'augments':
             stage = res.get('stage')
-            prev = res.get('prev_augment_count', 0)
-            if prev:
-                self.augment_calls[stage] = prev
-            else:
+            current = self.augment_calls.get(stage, 0)
+            if current <= 1:
                 self.augment_calls.pop(stage, None)
+            else:
+                self.augment_calls[stage] = current - 1
         else:
-            self.last_event = res.get('prev_last_event')
-            self.next_call = res.get('prev_next_call', self.next_call)
-        self.backoff = res.get('prev_backoff', self.backoff)
-        dedupe_key = res.get('dedupe_key')
-        self.sent.discard(dedupe_key)
+            if owner is not None and self._last_event_owner == owner:
+                self.last_event = None
+                self._last_event_owner = None
+            if owner is not None and self._next_call_owner == owner:
+                self.next_call = 0
+                self._next_call_owner = None
+        if owner is not None and self._backoff_owner == owner:
+            self.backoff = 0
+            self._backoff_owner = None
+        self.sent.discard(res.get('dedupe_key'))
         if self.used > 0:
             self.used -= 1
 
@@ -1590,7 +1612,7 @@ class Advisor:
             self._reservations.pop(id(token), None)
 
     def _token_can_send_locked(self, token):
-        if self.suspended:
+        if self.blocked or self.suspended:
             return False
         if token[0] is not self.match:
             return False
@@ -1689,8 +1711,14 @@ class Advisor:
                 continue
             if status not in ('ok', 'abstain', 'proxy_config', 'cancelled'):
                 self.backoff = now + 45
+            if self.blocked:
+                # Once blocked, never adopt any later success result (regardless of ordering).
+                self.visible = None
+                continue
             if text and fresh:
                 self.visible = (key, text, now + (10 if key[0] == 'augments' else 25))
+        if self.blocked:
+            self.visible = None
 
     def _review_for(self, scan, mode):
         review = self.review if mode in ('locked', 'comps') else None
@@ -1775,33 +1803,42 @@ class Advisor:
                 scan.get('level'), crafts, tuple(scan.get('roster_ids') or ()))
 
     def _dispatch(self, token, body, labels, mode, stage, event, now, dedupe_key=None):
+        applied_backoff = now + 2
+        owner = id(token)
         with self._state_lock:
-            self._reservations[id(token)] = {
+            dedupe = token[1] if dedupe_key is None else dedupe_key
+            res = {
                 'token': token,
+                'owner': owner,
                 'generation': self._generation,
                 'mode': mode,
                 'stage': stage,
-                'dedupe_key': token[1] if dedupe_key is None else dedupe_key,
-                'prev_last_event': self.last_event,
-                'prev_next_call': self.next_call,
-                'prev_backoff': self.backoff,
-                'prev_augment_count': self.augment_calls.get(stage, 0),
+                'dedupe_key': dedupe,
                 'state': 'reserved',
                 'refunded': False,
             }
+            self._reservations[owner] = res
             self.pending = token
             self.used += 1
-            self.sent.add(token[1] if dedupe_key is None else dedupe_key)
-            self.backoff = now + 2
+            self.sent.add(dedupe)
+            self.backoff = applied_backoff
+            self._backoff_owner = owner
             if mode == 'augments':
                 self.augment_calls[stage] = self.augment_calls.get(stage, 0) + 1
             else:
                 self.last_event = event
+                self._last_event_owner = owner
                 self.next_call = now + 40
+                self._next_call_owner = owner
+            self.last_dispatched = True
         threading.Thread(target=self._run, args=(token, body, labels), daemon=True, name='jev.advice').start()
 
     def advise(self, scan, payload, cat, owned, goal, target, *, now=None, match_memory=None):
+        self.last_dispatched = False
         now = time.monotonic() if now is None else now
+        if self.blocked:
+            self.visible = None
+            return ''
         mode = payload.get('mode')
         review = self._review_for(scan, mode)
         identity, dedupe_key, mode, stage, gold, remaining, crafts = self._build_identity(
@@ -1810,6 +1847,9 @@ class Advisor:
             self.visible = None
             self.current = identity
         self._drain(now)
+        if self.blocked:
+            self.visible = None
+            return ''
         if self.visible and now < self.visible[2]:
             return self.visible[1]
         if not self._within_budget(now, mode, stage, dedupe_key):
