@@ -75,6 +75,23 @@ def roster_stars(scan):
             if uid in roster and count in (1, 2, 3, 4)}
 
 
+def tempo_options(state):
+    level, gold = state['level'], state['gold']
+    actions = [('保留金錢', '本回合先存錢，尚未到升級或重抽節點時保留彈性')]
+    if gold >= 4 and level < 10:
+        remaining = state.get('xp_to_next_level')
+        if remaining is None:
+            actions.append(('優先買經驗值', '往下一個等級推進，升級費用未確認'))
+        else:
+            cost = (remaining + 3) // 4 * 4
+            if cost <= gold:
+                label = f'升至 {level+1} 等（估花 {cost} 金，剩 {gold-cost} 金）'
+                actions.append((label, label + '，到升級節點且能保留經濟時優先考慮'))
+    if gold >= 2:
+        actions.append(('優先刷新商店', '目前等級適合搜核心，且陣容仍缺關鍵升星時，先重抽一次再評估'))
+    return actions
+
+
 def plan(scan, payload, cat, owned, goal, target):
     """Project a small allowlist. Never serialize the scan, player data or UI."""
     mode = payload.get('mode')
@@ -94,6 +111,7 @@ def plan(scan, payload, cat, owned, goal, target):
              'equipped': sorted(name(x) for x in scan.get('equipped_items') or ()),
              'inventory': sorted(name(x) for x in scan.get('inventory_items') or ()),
              'augments': [augment(x) for x in owned]}
+    state['goal'] = {'placement': '優先穩定進前四', 'win': '優先爭取第一名'}.get(goal, goal)
     stars = roster_stars(scan)
     if stars:
         state['last_known_stars'] = {name(uid): count for uid, count in stars.items()}
@@ -102,6 +120,8 @@ def plan(scan, payload, cat, owned, goal, target):
         state['xp_to_next_level'] = remaining
     if target:
         state['locked_team'] = [name(x) for x in target.get('units', [])]
+        state['core_builds'] = [{'unit': name(b['unit']), 'items': [name(x) for x in b['items'][:3]]}
+                                for b in (target.get('builds') or [])[:2] if b.get('unit') and b.get('items')]
         if state['last_combat_roster']:
             state['target_overlap'] = sorted(set(state['locked_team']) & set(state['last_combat_roster']))
     questions, labels = {}, {}
@@ -118,8 +138,9 @@ def plan(scan, payload, cat, owned, goal, target):
         ids = [x['id'] for x in payload.get('items', []) if x.get('id') in cat.entities['augments']]
         if len(set(ids)) != 3 or set(ids).intersection(owned):
             return None
-        evidence = {row['id']: str(row.get('fit_summary') or '')[:120] for row in payload['items']}
-        add('augment', '依據效果、階段與鎖定陣容，哪個增幅提供的效益最直接？',
+        evidence = {row['id']: ' · '.join(filter(None, (row.get('tags'), row.get('fit_summary'))))[:120]
+                    for row in payload['items']}
+        add('augment', '比較三個增幅對本局目標的即時收益、核心裝備缺口及經濟代價。評級只作先驗，避免重複已有增幅的效益。',
             [('增幅 ' + name(x), augment(x) + ' ' + evidence[x]) for x in ids])
     else:
         level, gold = state['level'], state['gold']
@@ -138,7 +159,9 @@ def plan(scan, payload, cat, owned, goal, target):
                 add('team', '比較裝備、轉陣成本、羈絆與目標，優先考慮哪組核心？', teams)
         detail = payload.get('default_detail') or {}
         if mode == 'locked':
-            state['local_plan'] = detail.get('pacing_hint')
+            schedule = detail.get('tempo_plan') or {}
+            state['local_plan'] = {'pace': detail.get('pace_badge'), 'levels': schedule.get('level_line'),
+                                   'roll': schedule.get('roll_line'), 'current': detail.get('pacing_hint')}
             crafts = []
             for it in (detail.get('craftable_now') or [])[:4]:
                 if not it.get('id'):
@@ -152,13 +175,9 @@ def plan(scan, payload, cat, owned, goal, target):
                 crafts.append((label, f'{recipe} 合成 {title}，預定給 {role} {carrier_name}'))
             if crafts:
                 add('craft', '哪個合成選項最有利於目前的鎖定陣容？', crafts + [('保留散件', '等待核心裝備')])
-        actions = [('保留金錢', '存錢等待下一波')]
-        if gold >= 4 and level < 10:
-            actions.append(('優先買經驗值', '提高等級，擴充陣容'))
-        if gold >= 2:
-            actions.append(('優先刷新商店', '補齊陣容或提升星等'))
+        actions = tempo_options(state)
         if len(actions) > 1:
-            add('tempo', '依照階段、金錢、升級所需經驗、已知星等與陣容進度選擇下一步。統計名單可能過期。勿假設血量、連敗或未看見的棋子。', actions)
+            add('tempo', '選出本回合最符合陣容節奏的第一步。先對照目前階段與升級節點，再比較升級後餘額、核心星等及搜牌時機。未出現在統計中不代表缺少，勿假設血量或連敗。', actions)
     if not questions:
         return None
     return {'model': 'jev-latest', 'state': state, 'questions': questions}, labels
@@ -180,6 +199,8 @@ def render(response, labels, diagnostics=None):
             reason = 'invalid'
         elif pick == 'unknown':
             reason = 'unknown'
+        elif scores and (probs.keys() != valid or margin <= 0 or abs(sum(probs.values()) - 1) > .05):
+            reason = 'invalid'
         elif confidence >= (0.85 if key == 'shop' else 0.55):
             reason = 'accepted'
             lines.append(options[pick])
@@ -191,6 +212,8 @@ def render(response, labels, diagnostics=None):
         if diagnostics is not None:
             diagnostics[key] = dict(reason=reason, choice=pick if pick in valid else None,
                                     confidence=confidence if reason != 'invalid' else None, probabilities=probs)
+            if reason in ('accepted', 'reference'):
+                diagnostics[key]['recommendation'] = options[pick]
     return ' · '.join(lines)
 
 
@@ -320,7 +343,9 @@ class Advisor:
                     tuple(sorted(scan.get('inventory_items') or ())), tuple(scan.get('roster_ids') or ()),
                     tuple(sorted(scan.get('equipped_items') or ())))
         stage = scan.get('stage') or ''
-        identity += (experience(scan), tuple(sorted(roster_stars(scan).items())))
+        remaining = experience(scan)
+        identity += (remaining, gold if remaining else None, tuple(sorted(roster_stars(scan).items())),
+                     bool(scan.get('roster_cached')))
         if mode == 'augments':
             # The modal covers the HUD. Ignore OCR drift and local ranking order.
             identity = (mode, stage, (target or {}).get('id'), goal, tuple(owned),
@@ -341,7 +366,11 @@ class Advisor:
         if stage[:1] in ('2', '3', '4') and self.used >= {'2': 6, '3': 11, '4': 16}[stage[0]]:
             return ''
         # Ignore routine rounds and small gold changes. Preserve calls for new decisions.
-        event = (stage.split('-')[0], mode, (target or {}).get('id'), goal, tuple(owned),
+        # A newly affordable level and major round milestones warrant a new decision.
+        affordable = remaining is not None and gold >= (remaining + 3) // 4 * 4
+        milestone = max((m for m in ('3-2', '4-2', '4-5') if m[0] == stage[:1] and m <= stage),
+                        default=stage.split('-')[0])
+        event = (milestone, affordable, mode, (target or {}).get('id'), goal, tuple(owned),
                  scan.get('level'), crafts, tuple(scan.get('roster_ids') or ()))
         if mode != 'augments' and self.last_event == event and not review:
             return ''

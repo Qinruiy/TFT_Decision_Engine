@@ -120,6 +120,36 @@ def test_augments_override_normal_cooldown(catalog):
     assert not offer(6, ids[1:]) and len(calls) == 3
 
 
+def test_level_cost_and_stale_balance(catalog):
+    hud = {'level_alt': {'text': '級864/68', 'score': .99}}
+    scan = dict(stage='5-1', level=8, gold=58, hud_raw=hud)
+    payload = {'mode': 'locked'}
+    ai = jev.Advisor(lambda body: answer('tempo', 'c1'))
+    def advise(now):
+        return ai.advise(scan, payload, catalog, [], 'placement', None, now=now)
+    assert not advise(0)
+    assert '剩 54 金' in advise(1)
+    scan['gold'] = 56
+    assert not advise(2)
+    assert '剩 48 金' in jev.tempo_options(dict(level=8, gold=56, xp_to_next_level=5))[1][0]
+    assert not any('升至' in name for name, _ in jev.tempo_options(dict(level=8, gold=7, xp_to_next_level=5)))
+
+
+def test_milestones_and_advice_audit(catalog):
+    ai = jev.Advisor(lambda body: answer())
+    for now, stage in enumerate(('4-1', '4-2', '4-3', '4-5', '4-6')):
+        turn(ai, catalog, now * 60, stage)
+    assert ai.used == 3
+    row = answer()
+    details = {}
+    labels = {'tempo': {'c0': '保留金錢', 'c1': '刷新商店'}}
+    row['answers']['tempo']['probabilities'] = {'c0': .94, 'c1': .03, 'unknown': .03}
+    assert jev.render(row, labels, details) == details['tempo']['recommendation']
+    row['answers']['tempo']['choice'] = 'c1'
+    assert not jev.render(row, labels, details)
+    assert details['tempo']['reason'] == 'invalid'
+
+
 def test_reference_does_not_override_unknown_or_vision():
     labels = {'tempo': {'c0': '保留金錢', 'c1': '買經驗值', 'c2': '刷新商店'}}
     result = answer('tempo', 'c2', .33)
