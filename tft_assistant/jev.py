@@ -16,6 +16,20 @@ from . import diagnostics as debug
 from .data import DATA
 
 
+JEV_STATE_ALLOWLIST = frozenset({
+    'game', 'season', 'stage', 'goal', 'level', 'gold', 'last_combat_roster',
+    'roster_cached', 'traits', 'equipped', 'inventory', 'augments',
+    'last_known_stars', 'xp_to_next_level', 'locked_team', 'core_builds',
+    'target_overlap', 'local_plan', 'label', 'match_memory',
+})
+JEV_MEMORY_ALLOWLIST = frozenset({
+    'generation', 'core_comp', 'augments', 'abandoned_comps', 'recent',
+})
+JEV_MEMORY_ABANDONED_ALLOWLIST = frozenset({'comp', 'reason'})
+JEV_MEMORY_RECENT_ALLOWLIST = frozenset({'stage', 'hp', 'gold', 'level', 'streak', 'trend'})
+JEV_MEMORY_MAX_CHARS = 480
+
+
 class JevProxyConfigError(ValueError):
     """Raised when Jev has no usable proxy configuration; never falls back to direct."""
 
@@ -121,6 +135,100 @@ def request(body):
         conn.close()
 
 
+def _memory_text(value, limit=48):
+    if value is None:
+        return None
+    text = ' '.join(str(value).split())
+    if not text:
+        return None
+    return text if len(text) <= limit else text[:max(0, limit - 1)] + '…'
+
+
+def _memory_int(value, low, high):
+    if type(value) is not int or not low <= value <= high:
+        return None
+    return value
+
+
+def sanitize_match_memory(raw):
+    """Project match memory through an explicit allowlist and bounded-size guard."""
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    generation = _memory_int(raw.get('generation'), 0, 10**9)
+    if generation is not None:
+        out['generation'] = generation
+    core = _memory_text(raw.get('core_comp'), 48)
+    if core:
+        out['core_comp'] = core
+    augments = []
+    if isinstance(raw.get('augments'), list):
+        for item in raw['augments']:
+            text = _memory_text(item, 48)
+            if text and text not in augments:
+                augments.append(text)
+    if augments:
+        out['augments'] = augments[-4:]
+    abandoned = []
+    if isinstance(raw.get('abandoned_comps'), list):
+        for row in raw['abandoned_comps']:
+            if not isinstance(row, dict):
+                continue
+            entry = {}
+            comp = _memory_text(row.get('comp'), 48)
+            reason = _memory_text(row.get('reason'), 48)
+            if comp:
+                entry['comp'] = comp
+            if reason:
+                entry['reason'] = reason
+            if entry and entry not in abandoned and set(entry) <= JEV_MEMORY_ABANDONED_ALLOWLIST:
+                abandoned.append(entry)
+    if abandoned:
+        out['abandoned_comps'] = abandoned[-3:]
+    recent = []
+    if isinstance(raw.get('recent'), list):
+        for row in raw['recent']:
+            if not isinstance(row, dict):
+                continue
+            entry = {}
+            stage = _memory_text(row.get('stage'), 16)
+            if stage:
+                entry['stage'] = stage.replace(' ', '')
+            for key, low, high in (('hp', 0, 9999), ('gold', 0, 9999),
+                                   ('level', 0, 99), ('streak', -20, 20)):
+                num = _memory_int(row.get(key), low, high)
+                if num is not None:
+                    entry[key] = num
+            trend = _memory_text(row.get('trend'), 24)
+            if trend:
+                entry['trend'] = trend
+            if entry and entry not in recent and set(entry) <= JEV_MEMORY_RECENT_ALLOWLIST:
+                recent.append(entry)
+    if recent:
+        out['recent'] = recent[-4:]
+    if not any(key in out for key in ('core_comp', 'augments', 'abandoned_comps', 'recent')):
+        return None
+    # Total size cap: drop oldest list entries first, never allow unbounded strings.
+    while len(json.dumps(out, ensure_ascii=False)) > JEV_MEMORY_MAX_CHARS:
+        if out.get('recent'):
+            out['recent'].pop(0)
+            if not out['recent']:
+                out.pop('recent')
+        elif out.get('abandoned_comps'):
+            out['abandoned_comps'].pop(0)
+            if not out['abandoned_comps']:
+                out.pop('abandoned_comps')
+        elif out.get('augments'):
+            out['augments'].pop(0)
+            if not out['augments']:
+                out.pop('augments')
+        else:
+            out.pop('core_comp', None)
+            if not any(key in out for key in ('core_comp', 'augments', 'abandoned_comps', 'recent')):
+                return None
+    return out
+
+
 def choice(prompt, options):
     return {'type': 'choice', 'instructions': prompt + ' 資料不足請選 unknown。',
             'criteria': {**options, 'unknown': '證據不足或沒有合適選項'}}
@@ -170,7 +278,7 @@ _GOAL_TEXT = {
 }
 
 
-def plan(scan, payload, cat, owned, goal, target):
+def plan(scan, payload, cat, owned, goal, target, *, match_memory=None):
     """Project a small allowlist. Never serialize the scan, player data or UI."""
     mode = payload.get('mode')
     stage = scan.get('stage') or ''
@@ -202,6 +310,11 @@ def plan(scan, payload, cat, owned, goal, target):
                                 for b in (target.get('builds') or [])[:2] if b.get('unit') and b.get('items')]
         if state['last_combat_roster']:
             state['target_overlap'] = sorted(set(state['locked_team']) & set(state['last_combat_roster']))
+    if match_memory is not None:
+        raw_memory = match_memory.jev_summary() if hasattr(match_memory, 'jev_summary') else match_memory
+        memory = sanitize_match_memory(raw_memory)
+        if memory is not None:
+            state['match_memory'] = memory
     questions, labels = {}, {}
     def add(key, prompt, pairs):
         labels[key] = {f'c{i}': title for i, (title, _) in enumerate(pairs)}
@@ -258,7 +371,8 @@ def plan(scan, payload, cat, owned, goal, target):
             add('tempo', '選出本回合最符合陣容節奏的第一步。先對照目前階段與升級節點，再比較升級後餘額、核心星等及搜牌時機。未出現在統計中不代表缺少，勿假設血量或連敗。', actions)
     if not questions:
         return None
-    return {'model': 'jev-latest', 'state': state, 'questions': questions}, labels
+    safe_state = {key: value for key, value in state.items() if key in JEV_STATE_ALLOWLIST}
+    return {'model': 'jev-latest', 'state': safe_state, 'questions': questions}, labels
 
 
 def render(response, labels, diagnostics=None):
@@ -479,7 +593,7 @@ class Advisor:
             self.next_call = now + 40
         threading.Thread(target=self._run, args=(token, body, labels), daemon=True, name='jev.advice').start()
 
-    def advise(self, scan, payload, cat, owned, goal, target, *, now=None):
+    def advise(self, scan, payload, cat, owned, goal, target, *, now=None, match_memory=None):
         now = time.monotonic() if now is None else now
         mode = payload.get('mode')
         review = self._review_for(scan, mode)
@@ -500,7 +614,7 @@ class Advisor:
         if self.last_scan is scan and mode != 'augments' and not review:
             return ''
         self.last_scan = scan
-        job = plan(scan, payload, cat, owned, goal, target)
+        job = plan(scan, payload, cat, owned, goal, target, match_memory=match_memory)
         if not job:
             return ''
         body, labels = job

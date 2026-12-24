@@ -34,6 +34,7 @@ from ..daily_update import DailyCompUpdater
 from ..data import DATA, DataStore, atomic_json
 from ..hotkeys import CaptureHotkey, load_hotkey_config
 from ..lookup import compare_augments, find_comp
+from ..match_memory import MatchMemory
 from ..match_timeline import MatchTimeline
 from ..model_api import ModelSettings
 from ..models import GameState
@@ -190,6 +191,10 @@ class QtApp(QMainWindow):
         self.game_frames = capture.GameFrames()
         self.session = session
         self.jev = Advisor.configured() if session is not None else None
+        self.match_memory = None
+        if self.jev is not None:
+            self.match_memory = MatchMemory()
+            self.match_memory.begin_match()
         if session is not None:
             session.poll()
             debug.record('session.phase', phase=session.phase, paused=session.paused)
@@ -1052,6 +1057,9 @@ class QtApp(QMainWindow):
         name = comp["name"] if comp else cid
         if cid in self.excluded_comps:
             self.excluded_comps.remove(cid)
+            memory = getattr(self, 'match_memory', None)
+            if isinstance(memory, MatchMemory):
+                memory.reinstate_comp(cid)
             self.set_status(f"已恢复阵容「{name}」参与推荐。")
         else:
             self.excluded_comps.add(cid)
@@ -1064,6 +1072,10 @@ class QtApp(QMainWindow):
         debug.record("comp.excluded_updated", excluded=sorted(self.excluded_comps))
 
     def clear_excluded_comps(self):
+        memory = getattr(self, 'match_memory', None)
+        if isinstance(memory, MatchMemory):
+            for cid in list(self.excluded_comps):
+                memory.reinstate_comp(cid)
         self.excluded_comps.clear()
         self.quick_lookup.render_list(keep_selection=True)
         self.quick_lookup_overlay.panel.render_list(keep_selection=True)
@@ -2467,6 +2479,28 @@ class QtApp(QMainWindow):
             pending_aug_pick=self._pending_aug_pick,
         )
 
+    def _sync_jev_memory(self, catalog, scan):
+        """Update Jev-only match memory; never called unless Jev is enabled."""
+        memory = getattr(self, 'match_memory', None)
+        if not isinstance(memory, MatchMemory):
+            return
+        scan = scan or {}
+        stage = scan.get('stage')
+        memory.record_snapshot(stage=stage, hp=scan.get('hp'), gold=scan.get('gold'),
+                               level=scan.get('level'), streak=scan.get('streak'))
+        names = {aid: (catalog.display_name(aid) if catalog else aid) for aid in self.owned_augments}
+        memory.sync_augments(list(self.owned_augments), names)
+        if self.state.target_comp:
+            comp = find_comp(catalog, self.state.target_comp) if catalog else None
+            comp_name = (comp or {}).get('name') or self.state.target_comp
+            memory.set_core_comp(self.state.target_comp, name=comp_name, stage=stage,
+                                 abandon_reason='切换锁阵目标')
+        else:
+            memory.clear_core_comp(reason='解除锁阵', stage=stage)
+        for cid in sorted(self.excluded_comps):
+            comp = find_comp(catalog, cid) if catalog else None
+            memory.abandon_comp(cid, '玩家排除同行', name=(comp or {}).get('name') or cid, stage=stage)
+
     def update_overlay(self):
         if not self.overlay or self.closed:
             return
@@ -2489,8 +2523,10 @@ class QtApp(QMainWindow):
                 cat = self.ranking_catalog or self.catalog
                 try:
                     target = find_comp(cat, self.state.target_comp) if self.state.target_comp else None
+                    self._sync_jev_memory(cat, self.last_board_scan)
                     tip = self.jev.advise(self.last_board_scan, payload, cat, self.owned_augments,
-                                          self.quick_lookup.goal(), target)
+                                          self.quick_lookup.goal(), target,
+                                          match_memory=getattr(self, 'match_memory', None))
                     if self.jev.notice:
                         self.set_status(self.jev.notice)
                         self.jev.notice = ''
@@ -3246,6 +3282,9 @@ class QtApp(QMainWindow):
             return
         if getattr(self, 'jev', None):
             self.jev.reset()
+        memory = getattr(self, 'match_memory', None)
+        if isinstance(memory, MatchMemory) and tracker.match != previous:
+            memory.begin_match()
         debug.record('session.phase', phase=tracker.phase, paused=tracker.paused)
         if tracker.paused or tracker.match:
             self.capture_generation += 1
@@ -3325,6 +3364,11 @@ class QtApp(QMainWindow):
 
     def _reset_match_progress(self, reason="user_new_match"):
         """Reset per-match state (target comp, owned augments, excluded comps, collab, timeline)."""
+        if isinstance(getattr(self, 'jev', None), Advisor):
+            self.jev.reset()
+        memory = getattr(self, 'match_memory', None)
+        if isinstance(memory, MatchMemory):
+            memory.begin_match()
         self.state = GameState(season=self.catalog.season, patch=self.catalog.patch,
                                catalog_snapshot=self.catalog.snapshot) if self.catalog else GameState()
         self.owned_augments = []
