@@ -4,6 +4,7 @@ from contextvars import copy_context
 import ctypes
 from ctypes import wintypes
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -55,7 +56,7 @@ from ..overlay_model import (
 from ..recap import RecapRecognizer
 from ..single_instance import SingleInstanceGuard, activate_existing_window
 from ..unit_identity import fetch_portraits, reference_directory
-from ..visual_attributes import ItemIcons, base_item_id, fetch_items, item_directory
+from ..visual_attributes import ItemIcons, base_item_id, fetch_items, has_enemy_healthbars, item_directory
 from .calibration_dialog import QtCalibrationDialog
 from .custom_comp_editor import QtCustomCompEditorDialog
 from .dialogs import (
@@ -83,17 +84,47 @@ _AUGMENT_SCAN_STAGES = frozenset({"1-4", "2-1", "2-2", "3-1", "3-2", "3-3", "4-1
 _PENDING_AUG_CONFIRM_WINDOW_S = 120.0
 
 
+def _pending_age(pending, now=None):
+    """Return seconds since a valid pending-pick timestamp, or None when the timestamp is invalid."""
+    if not isinstance(pending, dict):
+        return None
+    closed_at = pending.get("closed_at")
+    if isinstance(closed_at, bool) or not isinstance(closed_at, (int, float)):
+        return None
+    try:
+        closed_value = float(closed_at)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(closed_value) or closed_value < 0:
+        return None
+    clock_value = time.monotonic() if now is None else now
+    if isinstance(clock_value, bool) or not isinstance(clock_value, (int, float)):
+        return None
+    try:
+        clock = float(clock_value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(clock):
+        return None
+    age = clock - closed_value
+    if not math.isfinite(age) or age < 0:
+        return None
+    return age
+
+
 def _pending_confirmation_choices(pending, *, active_session=False, now=None):
     """Return offered candidate ids while an unresolved augment pick may still be confirmed."""
     if not isinstance(pending, dict):
         return ()
     if not active_session:
-        closed_at = pending.get("closed_at")
-        if isinstance(closed_at, (int, float)):
-            clock = time.monotonic() if now is None else float(now)
-            if clock - float(closed_at) > _PENDING_AUG_CONFIRM_WINDOW_S:
-                return ()
+        age = _pending_age(pending, now)
+        if age is None or age > _PENDING_AUG_CONFIRM_WINDOW_S:
+            return ()
     return tuple(c for c in (pending.get("choices") or ()) if c)
+
+
+def _augment_session_frozen(session):
+    return bool(isinstance(session, dict) and (session.get("exited") or session.get("frozen")))
 
 
 def _pipeline_for(app):
@@ -215,6 +246,7 @@ class QtApp(QMainWindow):
         self._last_auto_aug_round = None
         self._pending_aug_pick = None
         self._pillar_confirm_votes = {}
+        self._augment_view_exited_stage = None
         self._user_removed_augments = set()
         self._recent_modal_choices = set()
         self._match_peak_stage = None
@@ -1247,6 +1279,8 @@ class QtApp(QMainWindow):
             self.last_augment_comparison = None
             self._active_aug_session = None
             self._pending_aug_pick = None
+            self._pillar_confirm_votes.clear()
+            self._augment_view_exited_stage = None
             if isinstance(self.last_board_scan, dict):
                 self.last_board_scan.pop("augment_comparison", None)
                 self.last_board_scan.pop("augment_choices", None)
@@ -1481,6 +1515,7 @@ class QtApp(QMainWindow):
 
     def dismiss_pending_aug_pick(self):
         self._pending_aug_pick = None
+        self._pillar_confirm_votes.clear()
         self.update_overlay()
 
     def _cursor_inside_own_overlay(self, px, py) -> bool:
@@ -1519,9 +1554,12 @@ class QtApp(QMainWindow):
             return
         self.scan_current_board(trigger="auto")
 
-    def _trigger_augment_reroll_fast_scan(self, reroll_ts=None):
+    def _trigger_augment_reroll_fast_scan(self, reroll_ts=None, session_id=None):
         """Ultra-fast augment-only OCR refresh (~80-150ms) right after clicking a reroll button."""
-        if self.closed or self._active_aug_session is None or self.aug_reroll_busy:
+        session = self._active_aug_session
+        if self.closed or session is None or self.aug_reroll_busy or _augment_session_frozen(session):
+            return
+        if session_id is not None and session.get("session_id") != session_id:
             return
         scanner = self.board_scanner
         if scanner is None:
@@ -1533,6 +1571,7 @@ class QtApp(QMainWindow):
             return
         self.aug_reroll_busy = True
         generation = self.capture_generation
+        result_session_id = session.get("session_id")
         cal = dict(self.calibration)
         context = contextvars.copy_context()
 
@@ -1541,30 +1580,44 @@ class QtApp(QMainWindow):
                 img = (self.game_frames.foreground_frame(win_obj) if win_obj.standalone
                        else capture.capture(win_obj, foreground_only=True))
                 if img is None:
-                    self.aug_reroll_results.put((None, generation, reroll_ts, "no_frame"))
+                    self.aug_reroll_results.put((None, generation, reroll_ts, "no_frame", result_session_id))
                     return
                 res = scanner.scan_augment_choices_only(img, calibration=cal)
-                self.aug_reroll_results.put((res, generation, reroll_ts, None))
+                self.aug_reroll_results.put((res, generation, reroll_ts, None, result_session_id))
             except Exception as err:
-                self.aug_reroll_results.put((None, generation, reroll_ts, str(err)))
+                self.aug_reroll_results.put((None, generation, reroll_ts, str(err), result_session_id))
 
         threading.Thread(target=lambda: context.run(run), name="augment.reroll_fast_scan", daemon=True).start()
 
     def drain_aug_reroll_scan(self):
         try:
             while True:
-                res, generation, reroll_ts, error = self.aug_reroll_results.get_nowait()
+                item = self.aug_reroll_results.get_nowait()
+                if len(item) == 5:
+                    res, generation, reroll_ts, error, result_session_id = item
+                else:
+                    res, generation, reroll_ts, error = item
+                    result_session_id = None
                 self.aug_reroll_busy = False
                 if generation != self.capture_generation or self.closed or error or not isinstance(res, dict):
                     continue
-                if self._active_aug_session is None:
+                session = self._active_aug_session
+                if session is None or _augment_session_frozen(session):
+                    continue
+                current_session_id = session.get("session_id")
+                if result_session_id is None:
+                    # Legacy 4-tuple test/result without a session token is only accepted by a
+                    # session that itself carries no token; new sessions always tag their results.
+                    if current_session_id is not None:
+                        continue
+                elif result_session_id != current_session_id:
                     continue
                 new_choices = list(res.get("augment_choices") or [])
                 if not new_choices or sum(1 for c in new_choices if c) < 2:
                     continue
-                prev_choices = list(self._active_aug_session.get("choices") or [])
+                prev_choices = list(session.get("choices") or [])
                 if new_choices != prev_choices:
-                    self._active_aug_session["choices"] = list(new_choices)
+                    session["choices"] = list(new_choices)
                     self._recent_modal_choices.update(c for c in new_choices if c)
                     if isinstance(self.last_board_scan, dict):
                         self.last_board_scan["augment_choices"] = list(new_choices)
@@ -1582,7 +1635,7 @@ class QtApp(QMainWindow):
             pass
 
     def _poll_augment_cursor(self):
-        if self.closed or self._active_aug_session is None:
+        if self.closed or self._active_aug_session is None or _augment_session_frozen(self._active_aug_session):
             return
         idx = self.window_picker.currentIndex()
         win_obj = self.windows[idx] if 0 <= idx < len(self.windows) else None
@@ -1592,7 +1645,7 @@ class QtApp(QMainWindow):
     def _sample_augment_cursor_slot(self, win_obj=None):
         """Read-only Win32 physical-pixel click & stable-hover capture while 3-augment modal is open."""
         session = self._active_aug_session
-        if not session or session.get("click_locked"):
+        if not session or session.get("click_locked") or _augment_session_frozen(session):
             return
         if win_obj is None:
             idx = self.window_picker.currentIndex()
@@ -1634,8 +1687,9 @@ class QtApp(QMainWindow):
         if 0.70 < ry <= 0.87 and 0.13 <= rx <= 0.87:
             if lbtn_pressed and (now - float(session.get("last_reroll_click_ts") or 0.0)) > 0.55:
                 session["last_reroll_click_ts"] = now
-                QTimer.singleShot(360, lambda ts=now: self._trigger_augment_reroll_fast_scan(ts))
-                QTimer.singleShot(780, lambda ts=now: self._trigger_augment_reroll_fast_scan(ts))
+                session_id = session.get("session_id")
+                QTimer.singleShot(360, lambda ts=now, sid=session_id: self._trigger_augment_reroll_fast_scan(ts, sid))
+                QTimer.singleShot(780, lambda ts=now, sid=session_id: self._trigger_augment_reroll_fast_scan(ts, sid))
             return
         # Exclude top/bottom HUD chrome outside the 3 augment card bodies.
         if not (0.18 <= ry <= 0.72):
@@ -1676,17 +1730,32 @@ class QtApp(QMainWindow):
     def exit_augment_view(self):
         """Exit the augment 3-choice or artifact 4-choice view on the overlay and return to comp recommendations."""
         self.last_augment_comparison = None
-        # Only clear the display view here. Keep _active_aug_session so an augment pick that
-        # happened between scans is still resolved (or turned into a safe pending candidate)
-        # instead of being silently dropped before the next board scan.
-        kept_active = self._active_aug_session is not None
+        # Keep pre-exit evidence (choices/hover/click) but freeze the session: no new cursor
+        # clicks, no late reroll results, and auto scans in this round must not re-open the view.
+        session = self._active_aug_session
+        kept_active = session is not None
+        frozen = False
+        if isinstance(session, dict):
+            session["exited"] = True
+            session["frozen"] = True
+            frozen = True
+        pending = self._pending_aug_pick if isinstance(self._pending_aug_pick, dict) else {}
+        stage = None
+        if isinstance(session, dict):
+            stage = session.get("stage")
+        if not stage and isinstance(pending, dict):
+            stage = pending.get("stage")
+        if not stage and isinstance(self.last_board_scan, dict):
+            stage = self.last_board_scan.get("stage")
+        if stage:
+            self._augment_view_exited_stage = stage
         if isinstance(self.last_board_scan, dict):
             self.last_board_scan.pop("augment_comparison", None)
             self.last_board_scan.pop("augment_choices", None)
             self.last_board_scan.pop("artifact_choices", None)
             self.last_board_scan.pop("armory_choices", None)
             self.last_board_scan.pop("armory_kind", None)
-        debug.record("augment.view_exited", kept_active=kept_active)
+        debug.record("augment.view_exited", kept_active=kept_active, frozen=frozen, stage=stage)
         self.update_overlay()
         self.set_status("已退出选项界面，回到当前盘面阵容推荐。")
 
@@ -1703,6 +1772,9 @@ class QtApp(QMainWindow):
     def clear_owned_augments(self):
         self.owned_augments.clear()
         self._last_auto_aug_round = None
+        self._pending_aug_pick = None
+        self._pillar_confirm_votes.clear()
+        self._augment_view_exited_stage = None
         self.state.augments = []
         self._save_active_match_state()
         self.quick_lookup.render_list(keep_selection=True)
@@ -1796,6 +1868,7 @@ class QtApp(QMainWindow):
         self._last_auto_aug_round = None
         self._pending_aug_pick = None
         self._pillar_confirm_votes.clear()
+        self._augment_view_exited_stage = None
         self._user_removed_augments.clear()
         self._recent_modal_choices.clear()
         self._pvp_confirmed_count = 0
@@ -2177,14 +2250,19 @@ class QtApp(QMainWindow):
                     stage=scan.get("stage"),
                     level=scan.get("level"),
                 )
-        # Hard invariant: Stage 1 (1-1..1-4) can never legitimately carry owned augments from a prior match.
-        if new_st_now is not None and new_st_now[0] == 1 and (self.owned_augments or self.unlocked_champions):
+        # Hard invariant: Stage 1 (1-1..1-4) can never legitimately carry owned augments or
+        # unresolved pending augment evidence from a prior match.
+        if new_st_now is not None and new_st_now[0] == 1 and (
+                self.owned_augments or self.unlocked_champions or self._pending_aug_pick or self._active_aug_session):
             stale_augs = list(self.owned_augments)
             self.owned_augments = []
             self.state.augments = []
             self.unlocked_champions.clear()
             self._last_auto_aug_round = None
             self._pending_aug_pick = None
+            self._active_aug_session = None
+            self._pillar_confirm_votes.clear()
+            self._augment_view_exited_stage = None
             self._save_active_match_state()
             debug.record("augment.stage1_stale_cleared", cleared=stale_augs, stage=scan.get("stage"))
         if new_st_now is not None or isinstance(new_lv_now, int):
@@ -2229,6 +2307,10 @@ class QtApp(QMainWindow):
         stage = stabilized.get("stage")
         choices = list(stabilized["augment_choices"])
         self._recent_modal_choices.update(c for c in choices if c)
+        exited_stage = getattr(self, "_augment_view_exited_stage", None)
+        if exited_stage is not None and exited_stage != stage:
+            self._augment_view_exited_stage = None
+            exited_stage = None
         is_new_sess = (self._active_aug_session is None or self._active_aug_session.get("stage") != stage)
         # Preserve a previously confirmed slot when hovering a card enlarges/occludes its title
         # into a transient blank reading (never blocks real rerolls where a new ID or reroll click occurs).
@@ -2257,10 +2339,53 @@ class QtApp(QMainWindow):
                     self._save_active_match_state()
                     debug.record("augment.hide_modal_rollback", rolled_back=premature_id, stage=stage)
                 self._last_auto_aug_round = None
+        suppress_view = bool(exited_stage == stage and trigger == "auto")
+        explicit_reenter = bool(exited_stage == stage and trigger != "auto")
+        if suppress_view:
+            session = self._active_aug_session
+            if isinstance(session, dict) and not _augment_session_frozen(session):
+                session["exited"] = True
+                session["frozen"] = True
+            if _augment_session_frozen(session) and session.get("stage") == stage:
+                if list(session.get("choices") or []) != choices:
+                    # OCR saw a new roll after exit: invalidate click/hover evidence tied to old cards
+                    # but keep the session frozen and do not re-open the view.
+                    session["choices"] = list(choices)
+                    session["clicked_slot"] = None
+                    session["clicked_ts"] = 0.0
+                    session["last_stable_slot"] = None
+                    session["last_stable_ts"] = 0.0
+                    session["hover_slot"] = None
+                    session["hover_started_ts"] = 0.0
+                    session["last_hover_slot"] = None
+                    session["last_hover_ts"] = 0.0
+                    session["click_locked"] = False
+            elif isinstance(self._pending_aug_pick, dict) and self._pending_aug_pick.get("stage") == stage:
+                if list(self._pending_aug_pick.get("choices") or []) != choices:
+                    self._pending_aug_pick["choices"] = list(choices)
+                    self._pending_aug_pick["closed_at"] = time.monotonic()
+                    self._pillar_confirm_votes.clear()
+            stabilized.pop("augment_choices", None)
+            if isinstance(self.last_board_scan, dict):
+                self.last_board_scan.pop("augment_choices", None)
+                self.last_board_scan.pop("augment_comparison", None)
+            self.last_augment_comparison = None
+            debug.record("augment.view_suppressed", stage=stage, trigger=trigger, choices=choices)
+            self.update_overlay()
+            return
+        if explicit_reenter:
+            self._augment_view_exited_stage = None
+            session = self._active_aug_session
+            if _augment_session_frozen(session) and session.get("stage") == stage:
+                session["exited"] = False
+                session["frozen"] = False
+                # Rotate the session token so stale reroll results from before re-entry are dropped.
+                session["session_id"] = time.monotonic_ns()
         rerolled = (not is_new_sess and list(self._active_aug_session.get("choices") or []) != choices)
         if is_new_sess or rerolled:
             self._pending_aug_pick = None
             self._pillar_confirm_votes.clear()
+            self._augment_view_exited_stage = None
             try:
                 # Flush stale Win32 GetAsyncKeyState bit-0 before listening for the actual augment pick click.
                 ctypes.windll.user32.GetAsyncKeyState(0x01)
@@ -2268,6 +2393,7 @@ class QtApp(QMainWindow):
                 pass
             self._active_aug_session = {
                 "choices": choices, "stage": stage,
+                "session_id": time.monotonic_ns(), "exited": False, "frozen": False,
                 "last_hover_slot": None, "last_hover_ts": 0.0,
                 "hover_slot": None, "hover_started_ts": 0.0,
                 "last_stable_slot": None, "last_stable_ts": 0.0,
@@ -2308,13 +2434,14 @@ class QtApp(QMainWindow):
             now_c = time.monotonic()
             choices = list(sess.get("choices") or [])
             valid_choices = [c for c in choices if c]
+            exited = _augment_session_frozen(sess)
             c_slot = sess.get("clicked_slot")
             c_ts = float(sess.get("clicked_ts") or 0.0)
-            click_fresh = (c_slot is not None and (now_c - c_ts) <= 25.0)
+            click_fresh = (not exited and c_slot is not None and (now_c - c_ts) <= 25.0)
             s_slot = sess.get("last_stable_slot")
             s_ts = float(sess.get("last_stable_ts") or 0.0)
             stable_age = round(now_c - s_ts, 2) if s_slot is not None else None
-            hover_fresh = (s_slot is not None and (now_c - s_ts) <= 2.2)
+            hover_fresh = (not exited and s_slot is not None and (now_c - s_ts) <= 2.2)
 
             pillar_now = [a for a in (stabilized.get("pillar_augments") or ()) if a]
             pillar_hit = next(
@@ -2327,10 +2454,10 @@ class QtApp(QMainWindow):
             via = None
             if click_fresh and c_slot < len(choices) and choices[c_slot]:
                 picked, picked_slot, via = choices[c_slot], c_slot, "click"
-            elif self.session is None and pillar_hit is not None:
+            elif self.session is None and not exited and pillar_hit is not None:
                 picked_slot, picked = pillar_hit
                 via = "pillar"
-            elif self.session is None and (not click_fresh) and hover_fresh and s_slot < len(choices) and choices[s_slot]:
+            elif self.session is None and (not exited) and (not click_fresh) and hover_fresh and s_slot < len(choices) and choices[s_slot]:
                 picked, picked_slot, via = choices[s_slot], s_slot, "hover_at_close"
 
             if self.session and (picked in self._user_removed_augments or len(self.owned_augments) >= 4):
@@ -2366,6 +2493,7 @@ class QtApp(QMainWindow):
             stabilized.get("pillar_augments") or [],
             catalog,
             in_combat=bool(stabilized.get("in_combat")),
+            non_combat_evidence=isinstance(stabilized.get("in_combat"), bool),
         )
 
         self.last_augment_comparison = None
@@ -2972,10 +3100,22 @@ class QtApp(QMainWindow):
         def run():
             result = None
             try:
-                image, size = self.game_frames.foreground_strip(win, PILLAR_BOX)
-                if image is not None and size:
-                    result = pillar.read(image, client_size=size, stage=stage, prefer_ids=choices)
+                # Capture a full client frame once so both the pedestal strip and the same-frame
+                # combat/prep evidence (enemy health bars) describe the exact same moment.
+                frame, size = self.game_frames.foreground_strip(win, (0.0, 0.0, 1.0, 1.0))
+                if frame is not None and size:
+                    in_combat = bool(has_enemy_healthbars(frame))
+                    box = tuple(round(f * s) for f, s in zip(PILLAR_BOX, (size[0], size[1], size[0], size[1])))
+                    strip = frame.crop(box)
+                    result = pillar.read(strip, client_size=size, stage=stage, prefer_ids=choices)
+                    if isinstance(result, dict):
+                        result['in_combat'] = in_combat
+                        result['same_frame_non_combat'] = not in_combat
+                        result['frame_ok'] = True
+                    else:
+                        result = None
             except Exception as exc:
+                result = None
                 debug.record('augment.probe_failed', error=type(exc).__name__)
             finally:
                 self._pillar_results.put((generation, pending, win, result))
@@ -2987,16 +3127,32 @@ class QtApp(QMainWindow):
         generation, pending, win, result = self._pillar_results.get_nowait()
         self._pillar_busy = False
         session = getattr(self, 'session', None)
-        if (not result or self.closed or generation != self.capture_generation
-                or pending is not self._pending_aug_pick or (session and session.paused)
-                or self._active_aug_session or not capture.is_foreground(win)):
+        if (self.closed or generation != self.capture_generation
+                or pending is not self._pending_aug_pick):
+            return
+        if not isinstance(result, dict) or result.get('frame_ok') is not True:
+            # Probe exception / empty frame / missing evidence must break any vote streak.
+            self._pillar_confirm_votes.clear()
+            return
+        if ((session and session.paused) or self._active_aug_session
+                or not capture.is_foreground(win)):
+            self._pillar_confirm_votes.clear()
+            return
+        same_frame_non_combat = (
+            result.get('same_frame_non_combat') is True and result.get('in_combat') is False
+        )
+        if not same_frame_non_combat:
+            self._pillar_confirm_votes.clear()
             return
         self._sync_pillar_augments(
-            result['augments'], self.catalog, probe_slots=result['slots'],
-            in_combat=bool((self.last_board_scan or {}).get('in_combat')),
+            result.get('augments') or [], self.catalog,
+            probe_slots=result.get('slots') or [],
+            in_combat=False,
+            non_combat_evidence=True,
         )
 
-    def _sync_pillar_augments(self, pillar_augs, catalog, *, probe_slots=None, in_combat=False):
+    def _sync_pillar_augments(self, pillar_augs, catalog, *, probe_slots=None, in_combat=False,
+                              non_combat_evidence=False):
         """Confirm and merge left-pedestal 2D-matched augments into owned_augments.
 
         In the standalone TW session, a pedestal can only confirm an unresolved pick from the
@@ -3017,12 +3173,11 @@ class QtApp(QMainWindow):
             if not pending.get('stage'):
                 self._pillar_confirm_votes.clear()
                 return
-            closed_at = pending.get('closed_at')
-            if (isinstance(closed_at, (int, float))
-                    and time.monotonic() - float(closed_at) > _PENDING_AUG_CONFIRM_WINDOW_S):
+            age = _pending_age(pending)
+            if age is None or age > _PENDING_AUG_CONFIRM_WINDOW_S:
                 self._pillar_confirm_votes.clear()
                 return
-            if in_combat:
+            if in_combat or not non_combat_evidence:
                 self._pillar_confirm_votes.clear()
                 return
             candidates = set(pending.get('choices', ()))
@@ -3047,7 +3202,7 @@ class QtApp(QMainWindow):
                 self._save_active_match_state()
                 self.last_direction_sig = None
                 debug.record('augment.pillar_confirmed', picked=aid,
-                             delay_s=round(time.monotonic() - pending['closed_at'], 2) if 'closed_at' in pending else None)
+                             delay_s=round(age, 2) if age is not None else None)
             return
         if not pillar_augs or not catalog:
             return
@@ -3401,13 +3556,13 @@ class QtApp(QMainWindow):
             or (self.last_board_scan or {}).get("artifact_choices")
         )
         pending = self._pending_aug_pick or {}
-        closed_at = pending.get('closed_at')
+        age = _pending_age(pending, now=clock)
         awaiting = bool(
-            self.session and pending.get('stage') and isinstance(closed_at, (int, float))
-            and clock - float(closed_at) <= _PENDING_AUG_CONFIRM_WINDOW_S
+            self.session and isinstance(pending, dict) and pending.get('stage')
+            and age is not None and age <= _PENDING_AUG_CONFIRM_WINDOW_S
             and _pending_confirmation_choices(pending, now=clock)
         )
-        confirming = bool(awaiting and clock - float(closed_at) < 10)
+        confirming = bool(awaiting and age is not None and age < 10)
         scan_interval = decide_scan_interval(
             confirming=confirming, active_aug_session=self._active_aug_session,
             in_artifact_modal=in_artifact_modal,
@@ -3481,6 +3636,7 @@ class QtApp(QMainWindow):
         self._last_auto_aug_round = None
         self._pending_aug_pick = None
         self._pillar_confirm_votes.clear()
+        self._augment_view_exited_stage = None
         self._user_removed_augments.clear()
         self._recent_modal_choices.clear()
         self._pvp_confirmed_count = 0
