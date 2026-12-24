@@ -9,6 +9,7 @@ be rejected.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 import threading
 import time
 
@@ -16,15 +17,52 @@ import time
 _MAX_TEXT = 80
 _MAX_STAGE = 16
 _MAX_MATCH_ID = 48
+_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+_STAGE_RE = re.compile(r"[1-9]-[1-9]")
+_TREND_RE = re.compile(r"(?:flat|(?:hp|gold|lvl)[+-][0-9]{1,4}(?:,(?:hp|gold|lvl)[+-][0-9]{1,4}){0,2})")
+ABANDON_REASONS = frozenset({
+    "切换核心阵容", "切换锁阵目标", "解除锁阵", "玩家排除同行", "原因未知",
+})
 
 
 def _clean_text(value, limit=_MAX_TEXT):
-    if value is None:
+    """Return bounded text for string values only; unexpected objects are never coerced."""
+    if type(value) is not str:
         return None
-    text = " ".join(str(value).split())
+    text = " ".join(value.split())
     if not text:
         return None
     return text if len(text) <= limit else text[: max(0, limit - 1)] + "…"
+
+
+def _clean_id(value, limit=_MAX_TEXT):
+    if type(value) is not str:
+        return None
+    text = value.strip()
+    if not text or len(text) > limit or not _ID_RE.fullmatch(text):
+        return None
+    return text
+
+
+def _clean_stage(value):
+    if type(value) is not str:
+        return None
+    text = value.strip()
+    return text if _STAGE_RE.fullmatch(text) else None
+
+
+def _clean_reason(value):
+    if type(value) is not str:
+        return "原因未知"
+    text = value.strip()
+    return text if text in ABANDON_REASONS else "原因未知"
+
+
+def _clean_trend(value):
+    if type(value) is not str:
+        return None
+    text = value.strip()
+    return text if len(text) <= 48 and _TREND_RE.fullmatch(text) else None
 
 
 def _clean_int(value, low=None, high=None):
@@ -61,6 +99,7 @@ class MatchMemory:
         self._max_augments = max(1, int(max_augments))
         self._max_abandoned = max(1, int(max_abandoned))
         self.generation = 0
+        self.revision = 0
         self.match_id = None
         self._seq = 0
         self._snapshots = []
@@ -70,16 +109,24 @@ class MatchMemory:
 
     # ------------------------------------------------------------------ lifecycle
     def begin_match(self, match_id=None, *, now=None):
-        """Start a fresh match/epoch, clearing all prior match context."""
+        """Start a fresh match/epoch, clearing all prior match context and beginning a new budget epoch."""
         with self._lock:
             self.generation += 1
-            clean_id = _clean_text(match_id, _MAX_MATCH_ID)
+            self.revision += 1
+            clean_id = _clean_id(match_id, _MAX_MATCH_ID)
             self.match_id = clean_id or f"tde-match-{self.generation}"
             self._seq = 0
             self._snapshots.clear()
             self._augments.clear()
             self._core_comp = None
             self._abandoned.clear()
+            return self.generation, self.match_id
+
+    def invalidate(self):
+        """Invalidate in-flight async tokens while preserving same-match context and Jev budget."""
+        with self._lock:
+            self.generation += 1
+            self.revision += 1
             return self.generation, self.match_id
 
     def reset(self, *, now=None):
@@ -95,6 +142,11 @@ class MatchMemory:
         with self._lock:
             return self.generation, self.match_id
 
+    def version(self):
+        """Return ``(generation, revision)`` used to reject stale async decisions."""
+        with self._lock:
+            return self.generation, self.revision
+
     def is_current(self, generation=None, match_id=None):
         """Return True only when the supplied generation/match_id still matches this match.
 
@@ -108,7 +160,7 @@ class MatchMemory:
                 if type(generation) is not int or generation != self.generation:
                     return False
             if match_id is not None:
-                if self.match_id is None or str(match_id) != self.match_id:
+                if type(match_id) is not str or self.match_id is None or match_id != self.match_id:
                     return False
             return True
 
@@ -130,20 +182,18 @@ class MatchMemory:
             level = data.get("level") if level is None else level
             streak = data.get("streak") if streak is None else streak
             trend = data.get("trend") if trend is None else trend
-        stage_s = _clean_text(stage, _MAX_STAGE)
-        if stage_s:
-            stage_s = stage_s.replace(" ", "")
+        stage_s = _clean_stage(stage)
         hp_i = _clean_int(hp, 0, 9999)
         gold_i = _clean_int(gold, 0, 9999)
         level_i = _clean_int(level, 0, 99)
         streak_i = _clean_int(streak, -20, 20)
         if not stage_s and hp_i is None and gold_i is None and level_i is None and streak_i is None:
             return False
-        trend_s = _clean_text(trend, 32)
+        trend_s = _clean_trend(trend)
         with self._lock:
             last = self._snapshots[-1] if self._snapshots else None
             if last is not None and (last["stage"], last["hp"], last["gold"], last["level"], last["streak"]) == (
-                    stage_s, hp_i, gold_i, level_i, streak_i):
+                    stage_s or "?", hp_i, gold_i, level_i, streak_i):
                 return False
             if trend_s is None and last is not None:
                 changes = []
@@ -152,7 +202,10 @@ class MatchMemory:
                     if old is not None and new is not None and old != new:
                         changes.append(f"{label}{new - old:+d}")
                 trend_s = ",".join(changes) if changes else "flat"
+            if trend_s is None:
+                trend_s = "flat"
             self._seq += 1
+            self.revision += 1
             entry = {
                 "seq": self._seq,
                 "stage": stage_s or "?",
@@ -171,41 +224,51 @@ class MatchMemory:
     # ------------------------------------------------------------------ augments
     def record_augment(self, augment_id, *, name=None, stage=None):
         """Record an owned augment, deduplicated by id."""
-        aid = _clean_text(augment_id, _MAX_TEXT)
+        aid = _clean_id(augment_id, _MAX_TEXT)
         if not aid:
             return False
         label = _clean_text(name, _MAX_TEXT)
-        stage_s = _clean_text(stage, _MAX_STAGE)
+        stage_s = _clean_stage(stage)
         with self._lock:
             for row in self._augments:
                 if row["id"] == aid:
+                    changed = False
                     if label and not row.get("name"):
                         row["name"] = label
+                        changed = True
                     if stage_s and not row.get("stage"):
                         row["stage"] = stage_s
+                        changed = True
+                    if changed:
+                        self.revision += 1
                     return False
             self._augments.append({"id": aid, "name": label, "stage": stage_s})
+            self.revision += 1
             if len(self._augments) > self._max_augments:
                 del self._augments[:-self._max_augments]
             return True
 
     def remove_augment(self, augment_id):
-        aid = _clean_text(augment_id, _MAX_TEXT)
+        aid = _clean_id(augment_id, _MAX_TEXT)
         if not aid:
             return False
         with self._lock:
             before = len(self._augments)
             self._augments = [row for row in self._augments if row["id"] != aid]
-            return len(self._augments) != before
+            changed = len(self._augments) != before
+            if changed:
+                self.revision += 1
+            return changed
 
     def sync_augments(self, augment_ids, names=None):
         """Reconcile owned augments with the current list (dedupe, preserve order/labels)."""
         order, seen = [], set()
-        for raw in augment_ids or ():
-            aid = _clean_text(raw, _MAX_TEXT)
-            if aid and aid not in seen:
-                seen.add(aid)
-                order.append(aid)
+        if isinstance(augment_ids, (list, tuple, set)):
+            for raw in augment_ids:
+                aid = _clean_id(raw, _MAX_TEXT)
+                if aid and aid not in seen:
+                    seen.add(aid)
+                    order.append(aid)
         order = order[-self._max_augments:]
         label_map = names if isinstance(names, Mapping) else {}
         with self._lock:
@@ -217,22 +280,29 @@ class MatchMemory:
                 rebuilt.append({"id": aid, "name": label, "stage": old.get("stage")})
             changed = rebuilt != self._augments
             self._augments = rebuilt
+            if changed:
+                self.revision += 1
             return changed
 
     # ------------------------------------------------------------------ comps
     def set_core_comp(self, comp_id, *, name=None, stage=None, abandon_reason="切换核心阵容"):
         """Set the core comp intent, moving a replaced core comp to abandoned with a reason."""
-        cid = _clean_text(comp_id, _MAX_TEXT)
+        cid = _clean_id(comp_id, _MAX_TEXT)
         if not cid:
             return False
         label = _clean_text(name, _MAX_TEXT)
-        stage_s = _clean_text(stage, _MAX_STAGE)
+        stage_s = _clean_stage(stage)
         with self._lock:
             if self._core_comp and self._core_comp["id"] == cid:
-                if label:
+                changed = False
+                if label and self._core_comp.get("name") != label:
                     self._core_comp["name"] = label
-                if stage_s:
+                    changed = True
+                if stage_s and self._core_comp.get("stage") != stage_s:
                     self._core_comp["stage"] = stage_s
+                    changed = True
+                if changed:
+                    self.revision += 1
                 return False
             previous = self._core_comp
             if previous:
@@ -240,6 +310,7 @@ class MatchMemory:
                                      stage=previous.get("stage") or stage_s)
             self._abandoned = [row for row in self._abandoned if row["comp"] != cid]
             self._core_comp = {"id": cid, "name": label, "stage": stage_s}
+            self.revision += 1
             return True
 
     def clear_core_comp(self, *, reason=None, stage=None):
@@ -252,26 +323,34 @@ class MatchMemory:
                 self._abandon_locked(previous["id"], reason, name=previous.get("name"),
                                      stage=stage or previous.get("stage"))
             self._core_comp = None
+            self.revision += 1
             return True
 
     def _abandon_locked(self, comp_id, reason, *, name=None, stage=None):
-        cid = _clean_text(comp_id, _MAX_TEXT)
+        cid = _clean_id(comp_id, _MAX_TEXT)
         if not cid:
             return False
-        reason_s = _clean_text(reason, _MAX_TEXT)
+        reason_s = _clean_reason(reason)
         label = _clean_text(name, _MAX_TEXT)
-        stage_s = _clean_text(stage, _MAX_STAGE)
+        stage_s = _clean_stage(stage)
         for row in self._abandoned:
             if row["comp"] == cid:
-                if reason_s:
+                changed = False
+                if row.get("reason") != reason_s:
                     row["reason"] = reason_s
+                    changed = True
                 if label and not row.get("name"):
                     row["name"] = label
-                if stage_s:
+                    changed = True
+                if stage_s and row.get("stage") != stage_s:
                     row["stage"] = stage_s
+                    changed = True
+                if changed:
+                    self.revision += 1
                 return False
-        self._abandoned.append({"comp": cid, "name": label, "reason": reason_s or "原因未知",
+        self._abandoned.append({"comp": cid, "name": label, "reason": reason_s,
                                 "stage": stage_s})
+        self.revision += 1
         if len(self._abandoned) > self._max_abandoned:
             del self._abandoned[:-self._max_abandoned]
         return True
@@ -283,13 +362,16 @@ class MatchMemory:
 
     def reinstate_comp(self, comp_id):
         """Remove a comp from abandoned candidates (e.g. player un-excluded it)."""
-        cid = _clean_text(comp_id, _MAX_TEXT)
+        cid = _clean_id(comp_id, _MAX_TEXT)
         if not cid:
             return False
         with self._lock:
             before = len(self._abandoned)
             self._abandoned = [row for row in self._abandoned if row["comp"] != cid]
-            return len(self._abandoned) != before
+            changed = len(self._abandoned) != before
+            if changed:
+                self.revision += 1
+            return changed
 
     # ------------------------------------------------------------------ export/summary
     def export(self):
@@ -297,6 +379,7 @@ class MatchMemory:
         with self._lock:
             return {
                 "generation": self.generation,
+                "revision": self.revision,
                 "match_id": self.match_id,
                 "core_comp": dict(self._core_comp) if self._core_comp else None,
                 "augments": [dict(row) for row in self._augments],
@@ -360,38 +443,52 @@ class MatchMemory:
             return _clip(" | ".join(parts), limit)
 
     def jev_summary(self, max_chars=480):
-        """Return the structured allowlisted summary intended for the Jev request payload."""
+        """Return the structured allowlisted summary intended for the Jev request payload.
+
+        Only trusted IDs / strict enums / strict numeric or formatted fields are emitted;
+        user-facing display names are never included in outbound summaries.
+        """
         limit = max(0, int(max_chars))
         if limit == 0:
             return {}
         with self._lock:
             result = {"generation": self.generation}
-            if self._core_comp:
-                result["core_comp"] = _clean_text(self._label(self._core_comp), 48)
+            core_id = _clean_id(self._core_comp.get("id"), _MAX_TEXT) if self._core_comp else None
+            if core_id and not core_id.startswith("custom:"):
+                result["core_comp"] = core_id
             augments = []
             for row in self._augments:
-                label = _clean_text(self._label(row), 48)
-                if label and label not in augments:
-                    augments.append(label)
+                aid = _clean_id(row.get("id"), _MAX_TEXT)
+                if aid and not aid.startswith("custom:") and aid not in augments:
+                    augments.append(aid)
             if augments:
                 result["augments"] = augments[-4:]
             abandoned = []
             for row in self._abandoned[-3:]:
-                comp = _clean_text(row.get("name") or row.get("comp"), 48)
-                reason = _clean_text(row.get("reason"), 48) or "原因未知"
-                entry = {"comp": comp or "?", "reason": reason}
-                if entry not in abandoned:
-                    abandoned.append(entry)
+                comp = _clean_id(row.get("comp"), _MAX_TEXT)
+                if comp and comp.startswith("custom:"):
+                    comp = None
+                reason = _clean_reason(row.get("reason"))
+                if comp:
+                    entry = {"comp": comp, "reason": reason}
+                    if entry not in abandoned:
+                        abandoned.append(entry)
             if abandoned:
                 result["abandoned_comps"] = abandoned
             recent = []
             for snap in self._snapshots[-4:]:
-                row = {"stage": snap.get("stage") or "?"}
+                stage = _clean_stage(snap.get("stage"))
+                if not stage:
+                    continue
+                row = {"stage": stage}
                 for key in ("hp", "gold", "level", "streak"):
-                    if snap.get(key) is not None:
-                        row[key] = snap[key]
-                if snap.get("trend"):
-                    row["trend"] = _clean_text(snap["trend"], 24)
+                    num = _clean_int(snap.get(key), {"hp": 0, "gold": 0, "level": 0, "streak": -20}[key],
+                                     {"hp": 9999, "gold": 9999, "level": 99, "streak": 20}[key])
+                    if num is not None:
+                        row[key] = num
+                trend = _clean_trend(snap.get("trend"))
+                if trend:
+                    row["trend"] = trend
                 if row not in recent:
                     recent.append(row)
             if recent:

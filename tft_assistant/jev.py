@@ -3,6 +3,7 @@ import base64
 import http.client
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -14,6 +15,7 @@ from urllib.parse import urlsplit
 
 from . import diagnostics as debug
 from .data import DATA
+from .match_memory import ABANDON_REASONS
 
 
 JEV_STATE_ALLOWLIST = frozenset({
@@ -28,6 +30,11 @@ JEV_MEMORY_ALLOWLIST = frozenset({
 JEV_MEMORY_ABANDONED_ALLOWLIST = frozenset({'comp', 'reason'})
 JEV_MEMORY_RECENT_ALLOWLIST = frozenset({'stage', 'hp', 'gold', 'level', 'streak', 'trend'})
 JEV_MEMORY_MAX_CHARS = 480
+JEV_PACE_VALUES = frozenset({'5级赌狗', '6级赌狗', '7级赌狗', '速8', '速9', '灵活运营', '常规运营'})
+JEV_ROLE_VALUES = frozenset({'主C', '主坦', '核心', '副C', '副坦'})
+JEV_ID_RE = re.compile(r'[A-Za-z0-9_.:-]{1,80}')
+JEV_STAGE_RE = re.compile(r'[1-9]-[1-9]')
+JEV_TREND_RE = re.compile(r'(?:flat|(?:hp|gold|lvl)[+-][0-9]{1,4}(?:,(?:hp|gold|lvl)[+-][0-9]{1,4}){0,2})')
 
 
 class JevProxyConfigError(ValueError):
@@ -114,7 +121,130 @@ def _wrap_target_tls(conn):
     conn.sock = conn._context.wrap_socket(conn.sock, server_hostname=server_hostname)
 
 
+def _is_json_primitive(value):
+    return value is None or type(value) in (str, int, float, bool)
+
+
+def _validate_json_tree(value, depth=0):
+    if depth > 5:
+        raise ValueError('Jev request body is too deeply nested')
+    if _is_json_primitive(value):
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError('Jev request body contains non-string keys')
+            _validate_json_tree(item, depth + 1)
+        return
+    if type(value) is list:
+        for item in value:
+            _validate_json_tree(item, depth + 1)
+        return
+    raise ValueError('Jev request body contains unsupported value type')
+
+
+def _validate_wire_body(body):
+    """Fail closed before networking if the outbound payload is not strictly allowlisted JSON."""
+    if type(body) is not dict:
+        raise ValueError('Jev request body must be a dict')
+    if not body:
+        return
+    if not set(body) <= {'model', 'state', 'questions', 'assets'}:
+        raise ValueError('Jev request body contains unexpected top-level fields')
+    if 'model' in body and body.get('model') != 'jev-latest':
+        raise ValueError('Unexpected Jev model')
+    if 'state' in body:
+        state = body.get('state')
+        if type(state) is not dict or not set(state) <= JEV_STATE_ALLOWLIST:
+            raise ValueError('Jev state contains unexpected fields')
+        _validate_json_tree(state)
+        for key in ('last_combat_roster', 'traits', 'equipped', 'inventory', 'augments',
+                    'locked_team', 'target_overlap'):
+            if key in state and (type(state[key]) is not list
+                                 or any(type(item) is not str for item in state[key])):
+                raise ValueError('Invalid state list field: ' + key)
+        if 'last_known_stars' in state:
+            stars = state['last_known_stars']
+            if type(stars) is not dict or any(type(k) is not str or type(v) is not int or isinstance(v, bool)
+                                              for k, v in stars.items()):
+                raise ValueError('Invalid last_known_stars')
+        if 'core_builds' in state:
+            builds = state['core_builds']
+            if type(builds) is not list:
+                raise ValueError('Invalid core_builds')
+            for row in builds:
+                if (type(row) is not dict or not set(row) <= {'unit', 'items'}
+                        or type(row.get('unit')) is not str or type(row.get('items')) is not list
+                        or any(type(it) is not str for it in row.get('items'))):
+                    raise ValueError('Invalid core_builds entry')
+        if 'local_plan' in state:
+            local = state['local_plan']
+            if (type(local) is not dict or not set(local) <= {'pace', 'levels', 'roll', 'current'}
+                    or any(type(v) is not str for v in local.values())):
+                raise ValueError('Invalid local_plan')
+        for key in ('level', 'gold', 'xp_to_next_level', 'season'):
+            if key in state and (type(state[key]) is not int or isinstance(state[key], bool)):
+                raise ValueError('Invalid numeric state field: ' + key)
+        for key in ('game', 'stage', 'goal', 'label'):
+            if key in state and type(state[key]) is not str:
+                raise ValueError('Invalid string state field: ' + key)
+        if 'roster_cached' in state and type(state['roster_cached']) is not bool:
+            raise ValueError('Invalid roster_cached')
+        if 'match_memory' in state:
+            memory = state.get('match_memory')
+            if type(memory) is not dict or not set(memory) <= JEV_MEMORY_ALLOWLIST:
+                raise ValueError('Jev match_memory contains unexpected fields')
+            if 'abandoned_comps' in memory:
+                if type(memory.get('abandoned_comps')) is not list:
+                    raise ValueError('Invalid abandoned_comps')
+                for row in memory['abandoned_comps']:
+                    if type(row) is not dict or not set(row) <= JEV_MEMORY_ABANDONED_ALLOWLIST:
+                        raise ValueError('Invalid abandoned comp entry')
+            if 'recent' in memory:
+                if type(memory.get('recent')) is not list:
+                    raise ValueError('Invalid recent snapshots')
+                for row in memory['recent']:
+                    if type(row) is not dict or not set(row) <= JEV_MEMORY_RECENT_ALLOWLIST:
+                        raise ValueError('Invalid recent snapshot entry')
+    if 'questions' in body:
+        questions = body.get('questions')
+        if type(questions) is not dict:
+            raise ValueError('Jev questions must be a dict')
+        for key, question in questions.items():
+            if type(key) is not str or type(question) is not dict:
+                raise ValueError('Invalid Jev question')
+            if not set(question) <= {'type', 'instructions', 'criteria', 'options'}:
+                raise ValueError('Jev question contains unexpected fields')
+            if question.get('type') != 'choice' or type(question.get('instructions')) is not str:
+                raise ValueError('Invalid Jev question shape')
+            criteria = question.get('criteria')
+            if type(criteria) is not dict or any(type(k) is not str or type(v) is not str
+                                                 for k, v in criteria.items()):
+                raise ValueError('Invalid Jev question criteria')
+            if 'options' in question:
+                options = question['options']
+                if type(options) is not dict or any(type(k) is not str or type(v) is not str
+                                                    for k, v in options.items()):
+                    raise ValueError('Invalid Jev question options')
+    if 'assets' in body:
+        assets = body.get('assets')
+        if type(assets) is not dict or not assets:
+            raise ValueError('Invalid Jev assets')
+        for ref, asset in assets.items():
+            if type(ref) is not str or type(asset) is not dict:
+                raise ValueError('Invalid Jev asset')
+            if not set(asset) <= {'type', 'format', 'data_base64'}:
+                raise ValueError('Jev asset contains unexpected fields')
+            if asset.get('type') != 'image' or asset.get('format') != 'png':
+                raise ValueError('Invalid Jev asset type')
+            data = asset.get('data_base64')
+            if type(data) is not str or not re.fullmatch(r'[A-Za-z0-9+/=]{1,200000}', data):
+                raise ValueError('Invalid Jev asset data')
+    _validate_json_tree({k: v for k, v in body.items() if k != 'assets'})
+
+
 def request(body):
+    _validate_wire_body(body)
     headers = {'Authorization': 'Bearer ' + os.environ['TYPESAFE_API_KEY'].strip(),
                'Content-Type': 'application/json'}
     if body.get('assets'):
@@ -136,9 +266,10 @@ def request(body):
 
 
 def _memory_text(value, limit=48):
-    if value is None:
+    """Only accept bounded strings; never coerce dicts/lists/objects via str()."""
+    if type(value) is not str:
         return None
-    text = ' '.join(str(value).split())
+    text = ' '.join(value.split())
     if not text:
         return None
     return text if len(text) <= limit else text[:max(0, limit - 1)] + '…'
@@ -150,58 +281,90 @@ def _memory_int(value, low, high):
     return value
 
 
-def sanitize_match_memory(raw):
-    """Project match memory through an explicit allowlist and bounded-size guard."""
-    if not isinstance(raw, dict):
+def _safe_id(value, limit=80):
+    return type(value) is str and len(value) <= limit and JEV_ID_RE.fullmatch(value) is not None
+
+
+def _trusted_comp_ids(cat):
+    ids = set()
+    if cat is None:
+        return ids
+    pack = getattr(cat, 'pack', None) or {}
+    for bucket in (pack.get('comps'), (pack.get('academy') or {}).get('comps')):
+        if isinstance(bucket, (list, tuple)):
+            for row in bucket:
+                if isinstance(row, dict) and _safe_id(row.get('id'), 80):
+                    ids.add(row.get('id'))
+    return ids
+
+
+def _allowed_comp_id(value, cat):
+    if not _safe_id(value, 80) or cat is None:
+        return None
+    return value if value in _trusted_comp_ids(cat) else None
+
+
+def _allowed_augment_id(value, cat):
+    if not _safe_id(value, 80) or cat is None:
+        return None
+    entries = (getattr(cat, 'entities', None) or {}).get('augments') or {}
+    return value if value in entries else None
+
+
+def sanitize_match_memory(raw, catalog=None):
+    """Project match memory through an explicit allowlist with field AND value validation."""
+    if type(raw) is not dict:
         return None
     out = {}
     generation = _memory_int(raw.get('generation'), 0, 10**9)
     if generation is not None:
         out['generation'] = generation
-    core = _memory_text(raw.get('core_comp'), 48)
+    core = _allowed_comp_id(raw.get('core_comp'), catalog)
     if core:
         out['core_comp'] = core
     augments = []
-    if isinstance(raw.get('augments'), list):
+    if type(raw.get('augments')) is list:
         for item in raw['augments']:
-            text = _memory_text(item, 48)
-            if text and text not in augments:
-                augments.append(text)
+            aid = _allowed_augment_id(item, catalog)
+            if aid and aid not in augments:
+                augments.append(aid)
     if augments:
         out['augments'] = augments[-4:]
     abandoned = []
-    if isinstance(raw.get('abandoned_comps'), list):
+    if type(raw.get('abandoned_comps')) is list:
         for row in raw['abandoned_comps']:
-            if not isinstance(row, dict):
+            if type(row) is not dict:
                 continue
-            entry = {}
-            comp = _memory_text(row.get('comp'), 48)
-            reason = _memory_text(row.get('reason'), 48)
-            if comp:
-                entry['comp'] = comp
-            if reason:
-                entry['reason'] = reason
-            if entry and entry not in abandoned and set(entry) <= JEV_MEMORY_ABANDONED_ALLOWLIST:
+            comp = _allowed_comp_id(row.get('comp'), catalog)
+            if not comp:
+                continue
+            reason = row.get('reason')
+            reason = reason if type(reason) is str and reason in ABANDON_REASONS else '原因未知'
+            entry = {'comp': comp, 'reason': reason}
+            if entry not in abandoned and set(entry) <= JEV_MEMORY_ABANDONED_ALLOWLIST:
                 abandoned.append(entry)
     if abandoned:
         out['abandoned_comps'] = abandoned[-3:]
     recent = []
-    if isinstance(raw.get('recent'), list):
+    if type(raw.get('recent')) is list:
         for row in raw['recent']:
-            if not isinstance(row, dict):
+            if type(row) is not dict:
                 continue
-            entry = {}
-            stage = _memory_text(row.get('stage'), 16)
-            if stage:
-                entry['stage'] = stage.replace(' ', '')
+            stage = row.get('stage')
+            if type(stage) is not str:
+                continue
+            stage = stage.strip()
+            if not JEV_STAGE_RE.fullmatch(stage):
+                continue
+            entry = {'stage': stage}
             for key, low, high in (('hp', 0, 9999), ('gold', 0, 9999),
                                    ('level', 0, 99), ('streak', -20, 20)):
                 num = _memory_int(row.get(key), low, high)
                 if num is not None:
                     entry[key] = num
-            trend = _memory_text(row.get('trend'), 24)
-            if trend:
-                entry['trend'] = trend
+            trend = row.get('trend')
+            if type(trend) is str and len(trend) <= 48 and JEV_TREND_RE.fullmatch(trend.strip()):
+                entry['trend'] = trend.strip()
             if entry and entry not in recent and set(entry) <= JEV_MEMORY_RECENT_ALLOWLIST:
                 recent.append(entry)
     if recent:
@@ -236,11 +399,19 @@ def choice(prompt, options):
 
 def experience(scan):
     # TW HUD joins the level and XP without a separator, e.g. 級810/68.
-    level = scan.get('level')
-    raw = (scan.get('hud_raw') or {}).get('level_alt') or {}
-    if not isinstance(level, int) or not 1 <= level <= 10 or (raw.get('score') or 0) < .90:
+    if type(scan) is not dict:
         return None
-    match = re.fullmatch(rf'(?:等)?級{level}(\d{{1,3}})/(\d{{1,3}})', (raw.get('text') or '').replace(' ', ''))
+    level = scan.get('level')
+    hud = scan.get('hud_raw')
+    raw = (hud.get('level_alt') if type(hud) is dict else None) or {}
+    if type(raw) is not dict:
+        return None
+    if type(level) is not int or not 1 <= level <= 10 or (raw.get('score') or 0) < .90:
+        return None
+    text = raw.get('text')
+    if type(text) is not str:
+        return None
+    match = re.fullmatch(rf'(?:等)?級{level}(\d{{1,3}})/(\d{{1,3}})', text.replace(' ', ''))
     if match:
         xp, total = map(int, match.groups())
         if 0 <= xp < total <= 200:
@@ -249,9 +420,13 @@ def experience(scan):
 
 
 def roster_stars(scan):
-    roster = set(scan.get('roster_ids') or ())
-    return {uid: count for uid, count in (scan.get('roster_stars') or {}).items()
-            if uid in roster and count in (1, 2, 3, 4)}
+    raw_roster = scan.get('roster_ids') if isinstance(scan, dict) else None
+    roster = {uid for uid in raw_roster if type(uid) is str} if isinstance(raw_roster, (list, tuple, set)) else set()
+    raw_stars = scan.get('roster_stars') if isinstance(scan, dict) else None
+    if not isinstance(raw_stars, dict):
+        return {}
+    return {uid: count for uid, count in raw_stars.items()
+            if type(uid) is str and uid in roster and type(count) is int and count in (1, 2, 3, 4)}
 
 
 def tempo_options(state):
@@ -278,41 +453,240 @@ _GOAL_TEXT = {
 }
 
 
+def _known_name(cat, kind, identifier):
+    if type(identifier) is not str:
+        return None
+    entries = (getattr(cat, 'entities', None) or {}).get(kind) or {}
+    if identifier not in entries:
+        return None
+    value = cat.display_name(identifier)
+    return value if type(value) is str and value else None
+
+
+def _known_names(cat, kind, values):
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    names, ids = [], set()
+    entries = (getattr(cat, 'entities', None) or {}).get(kind) or {}
+    for value in values:
+        if type(value) is not str or value not in entries or value in ids:
+            continue
+        ids.add(value)
+        name = _known_name(cat, kind, value)
+        if name:
+            names.append(name)
+    return names
+
+
+def _trusted_names(cat, kind):
+    entries = (getattr(cat, 'entities', None) or {}).get(kind) or {}
+    return {name for identifier in entries if (name := _known_name(cat, kind, identifier))}
+
+
+def _strict_int(value, low, high):
+    return value if type(value) is int and low <= value <= high else None
+
+
+def _filtered_state(cat, state):
+    """Field-name AND field-value allowlist for the final Jev state."""
+    if type(state) is not dict:
+        return {}
+    out = {}
+    champion_names = _trusted_names(cat, 'champions')
+    item_names = _trusted_names(cat, 'items')
+    trait_names = _trusted_names(cat, 'traits')
+    augment_names = _trusted_names(cat, 'augments')
+    for key, value in state.items():
+        if key not in JEV_STATE_ALLOWLIST:
+            continue
+        if key == 'game':
+            if value == '聯盟戰棋':
+                out[key] = value
+        elif key == 'season':
+            if type(value) is int and value == getattr(cat, 'season', None):
+                out[key] = value
+        elif key == 'stage':
+            if type(value) is str and JEV_STAGE_RE.fullmatch(value):
+                out[key] = value
+        elif key == 'goal':
+            if type(value) is str and value in _GOAL_TEXT.values():
+                out[key] = value
+        elif key in ('level', 'gold', 'xp_to_next_level'):
+            num = _strict_int(value, 0, 9999)
+            if num is not None:
+                out[key] = num
+        elif key == 'roster_cached':
+            if type(value) is bool:
+                out[key] = value
+        elif key in ('last_combat_roster', 'locked_team', 'target_overlap'):
+            if isinstance(value, list):
+                clean = [v for v in value if type(v) is str and v in champion_names]
+                if clean:
+                    out[key] = clean
+        elif key == 'traits':
+            if isinstance(value, list):
+                clean = [v for v in value if type(v) is str and v in trait_names]
+                if clean:
+                    out[key] = clean
+        elif key in ('equipped', 'inventory'):
+            if isinstance(value, list):
+                clean = [v for v in value if type(v) is str and v in item_names]
+                if clean:
+                    out[key] = clean
+        elif key == 'augments':
+            if isinstance(value, list):
+                clean = []
+                for v in value:
+                    if type(v) is str and any(v.startswith(name + ' ') for name in augment_names) and len(v) <= 300:
+                        clean.append(v)
+                if clean:
+                    out[key] = clean
+        elif key == 'last_known_stars':
+            if type(value) is dict:
+                clean = {k: v for k, v in value.items()
+                         if type(k) is str and k in champion_names and type(v) is int and 1 <= v <= 4}
+                if clean:
+                    out[key] = clean
+        elif key == 'core_builds':
+            if isinstance(value, list):
+                clean = []
+                for row in value:
+                    if type(row) is not dict:
+                        continue
+                    unit = row.get('unit')
+                    items = row.get('items')
+                    if (type(unit) is str and unit in champion_names and isinstance(items, list)
+                            and all(type(it) is str and it in item_names for it in items)):
+                        entry = {'unit': unit, 'items': list(items[:3])}
+                        if entry not in clean:
+                            clean.append(entry)
+                if clean:
+                    out[key] = clean
+        elif key == 'local_plan':
+            if type(value) is dict:
+                stage = state.get('stage')
+                level = state.get('level')
+                gold = state.get('gold')
+                if (type(stage) is str and JEV_STAGE_RE.fullmatch(stage)
+                        and type(level) is int and type(gold) is int):
+                    allowed = _safe_local_plan(cat, stage, level, gold, value.get('pace'))
+                    clean = {}
+                    for field in ('pace', 'levels', 'roll', 'current'):
+                        if field in allowed and type(value.get(field)) is str and value.get(field) == allowed[field]:
+                            clean[field] = allowed[field]
+                    if clean:
+                        out[key] = clean
+        elif key == 'label':
+            if type(value) is str and value == 'fe7132a9-label':
+                out[key] = value
+        elif key == 'match_memory':
+            memory = sanitize_match_memory(value, cat)
+            if memory is not None:
+                out[key] = memory
+    return out
+
+
+def _safe_local_plan(cat, stage, level, gold, pace):
+    """Recompute local plan text only from trusted fixed templates + validated numbers/enums."""
+    from .overlay_model import build_comp_tempo_plan, pacing_advice
+    safe_pace = pace if type(pace) is str and pace in JEV_PACE_VALUES else ''
+    tempo = build_comp_tempo_plan(safe_pace, '', units=None, three_star_ids=None,
+                                  catalog=cat, stage=stage)
+    current = pacing_advice(stage, level, gold, safe_pace, '', units=None, hp=None)
+    plan_state = {}
+    if safe_pace:
+        plan_state['pace'] = safe_pace
+    for key, value in (('levels', tempo.get('level_line')), ('roll', tempo.get('roll_line')),
+                       ('current', current)):
+        if type(value) is str and 0 < len(value) <= 200:
+            plan_state[key] = value
+    return plan_state
+
+
 def plan(scan, payload, cat, owned, goal, target, *, match_memory=None):
     """Project a small allowlist. Never serialize the scan, player data or UI."""
+    if type(scan) is not dict or type(payload) is not dict:
+        return None
     mode = payload.get('mode')
-    stage = scan.get('stage') or ''
+    stage = scan.get('stage')
     goal_text = _GOAL_TEXT.get(goal)
-    if mode not in ('locked', 'comps', 'augments') or not re.fullmatch(r'[2-9]-[1-9]', stage) or not goal_text:
+    if (mode not in ('locked', 'comps', 'augments') or type(stage) is not str
+            or not JEV_STAGE_RE.fullmatch(stage) or not goal_text):
         return None
     name = cat.display_name
-    def augment(uid):
-        desc = (cat.tw_descriptions or {}).get(uid) or cat.entities['augments'].get(uid, {}).get('description', '')
-        return name(uid) + ' ' + re.sub(r'<[^>]*>|\s+', '', desc or '')[:180]
+    augment_entities = (getattr(cat, 'entities', None) or {}).get('augments') or {}
 
+    def augment(uid):
+        desc = (cat.tw_descriptions or {}).get(uid) or augment_entities.get(uid, {}).get('description', '')
+        desc = desc if type(desc) is str else ''
+        return name(uid) + ' ' + re.sub(r'<[^>]*>|\s+', '', desc)[:180]
+
+    owned_ids = []
+    if isinstance(owned, (list, tuple, set)):
+        for uid in owned:
+            if type(uid) is str and uid in augment_entities and uid not in owned_ids:
+                owned_ids.append(uid)
+    level_i = _strict_int(scan.get('level'), 1, 11)
+    gold_i = _strict_int(scan.get('gold'), 0, 9999)
+    roster_names = _known_names(cat, 'champions', scan.get('roster_ids'))
+    traits_raw = scan.get('traits')
+    trait_names = []
+    if isinstance(traits_raw, (list, tuple)):
+        for t in traits_raw:
+            if type(t) is not dict:
+                continue
+            if t.get('active', True) is not True and not t.get('active'):
+                continue
+            trait_name = _known_name(cat, 'traits', t.get('id'))
+            if trait_name and trait_name not in trait_names:
+                trait_names.append(trait_name)
     state = {'game': '聯盟戰棋', 'season': cat.season, 'stage': stage, 'goal': goal_text,
-             'level': scan.get('level'), 'gold': scan.get('gold'),
-             'last_combat_roster': [name(x) for x in scan.get('roster_ids') or ()],
-             'roster_cached': bool(scan.get('roster_cached')),
-             'traits': [name(t['id']) for t in scan.get('traits') or () if t.get('id') and t.get('active', True)],
-             'equipped': sorted(name(x) for x in scan.get('equipped_items') or ()),
-             'inventory': sorted(name(x) for x in scan.get('inventory_items') or ()),
-             'augments': [augment(x) for x in owned]}
-    stars = roster_stars(scan)
+             'level': level_i, 'gold': gold_i,
+             'last_combat_roster': roster_names,
+             'roster_cached': scan.get('roster_cached') is True,
+             'traits': trait_names,
+             'equipped': sorted(_known_names(cat, 'items', scan.get('equipped_items'))),
+             'inventory': sorted(_known_names(cat, 'items', scan.get('inventory_items'))),
+             'augments': [augment(x) for x in owned_ids]}
+    champions = (getattr(cat, 'entities', None) or {}).get('champions') or {}
+    stars = {uid: count for uid, count in roster_stars(scan).items()
+             if uid in champions and count in (1, 2, 3, 4)}
     if stars:
-        state['last_known_stars'] = {name(uid): count for uid, count in stars.items()}
+        name_map = {uid: _known_name(cat, 'champions', uid) for uid in stars}
+        clean_stars = {name_map[uid]: count for uid, count in stars.items() if name_map.get(uid)}
+        if clean_stars:
+            state['last_known_stars'] = clean_stars
     remaining = experience(scan)
     if remaining is not None:
         state['xp_to_next_level'] = remaining
-    if target:
-        state['locked_team'] = [name(x) for x in target.get('units', [])]
-        state['core_builds'] = [{'unit': name(b['unit']), 'items': [name(x) for x in b['items'][:3]]}
-                                for b in (target.get('builds') or [])[:2] if b.get('unit') and b.get('items')]
-        if state['last_combat_roster']:
-            state['target_overlap'] = sorted(set(state['locked_team']) & set(state['last_combat_roster']))
+    target_units = []
+    if type(target) is dict:
+        locked_names = _known_names(cat, 'champions', target.get('units'))
+        builds = []
+        raw_builds = target.get('builds')
+        if isinstance(raw_builds, (list, tuple)):
+            for b in raw_builds[:2]:
+                if type(b) is not dict:
+                    continue
+                unit_name = _known_name(cat, 'champions', b.get('unit'))
+                item_names = _known_names(cat, 'items', b.get('items'))[:3]
+                if unit_name and item_names:
+                    builds.append({'unit': unit_name, 'items': item_names})
+        if locked_names:
+            state['locked_team'] = locked_names
+        if builds:
+            state['core_builds'] = builds
+        if locked_names and roster_names:
+            overlap = sorted(set(locked_names) & set(roster_names))
+            if overlap:
+                state['target_overlap'] = overlap
+        raw_units = target.get('units') if isinstance(target.get('units'), (list, tuple)) else ()
+        for uid in raw_units:
+            if type(uid) is str and uid in champions and uid not in target_units:
+                target_units.append(uid)
     if match_memory is not None:
         raw_memory = match_memory.jev_summary() if hasattr(match_memory, 'jev_summary') else match_memory
-        memory = sanitize_match_memory(raw_memory)
+        memory = sanitize_match_memory(raw_memory, cat)
         if memory is not None:
             state['match_memory'] = memory
     questions, labels = {}, {}
@@ -326,52 +700,87 @@ def plan(scan, payload, cat, owned, goal, target, *, match_memory=None):
         }
 
     if mode == 'augments':
-        ids = [x['id'] for x in payload.get('items', []) if x.get('id') in cat.entities['augments']]
-        if len(set(ids)) != 3 or set(ids).intersection(owned):
+        ids = []
+        raw_items = payload.get('items') if isinstance(payload.get('items'), (list, tuple)) else ()
+        for row in raw_items:
+            if type(row) is not dict:
+                continue
+            iid = row.get('id')
+            if type(iid) is str and iid in augment_entities and iid not in ids:
+                ids.append(iid)
+        if len(ids) != 3 or set(ids).intersection(owned_ids):
             return None
-        evidence = {row['id']: ' · '.join(filter(None, (row.get('tags'), row.get('fit_summary'))))[:120]
-                    for row in payload['items']}
         add('augment', '比較三個增幅對本局目標的即時收益、核心裝備缺口及經濟代價。評級只作先驗，避免重複已有增幅的效益。',
-            [('增幅 ' + name(x), augment(x) + ' ' + evidence[x]) for x in ids])
+            [('增幅 ' + name(x), augment(x)) for x in ids])
     else:
-        level, gold = state['level'], state['gold']
-        if not level or gold is None:
+        if not level_i or gold_i is None:
             return None
         if mode == 'comps':
             teams = []
-            for row in payload.get('items', [])[:3]:
-                core = [name(u['id']) for u in row.get('key_units', []) if u.get('id')]
-                if core:
-                    title = ' / '.join(core[:2])
-                    overlap = sorted(set(core) & set(state['last_combat_roster']))
-                    evidence = f'，上次統計已有 {overlap}' if state['last_combat_roster'] else ''
-                    teams.append(('陣容 ' + title, f"{core}，節奏 {row.get('pace_badge')}，本機適配 {row.get('fit_pct')}%" + evidence))
+            raw_items = payload.get('items') if isinstance(payload.get('items'), (list, tuple)) else ()
+            for row in raw_items[:3]:
+                if type(row) is not dict:
+                    continue
+                core = []
+                raw_units = row.get('key_units') if isinstance(row.get('key_units'), (list, tuple)) else ()
+                for u in raw_units:
+                    if type(u) is not dict:
+                        continue
+                    uname = _known_name(cat, 'champions', u.get('id'))
+                    if uname and uname not in core:
+                        core.append(uname)
+                if not core:
+                    continue
+                title = ' / '.join(core[:2])
+                overlap = sorted(set(core) & set(state.get('last_combat_roster') or []))
+                evidence = f'，上次統計已有 {overlap}' if state.get('last_combat_roster') else ''
+                meta = []
+                pace = row.get('pace_badge')
+                if type(pace) is str and pace in JEV_PACE_VALUES:
+                    meta.append('節奏 ' + pace)
+                fit = row.get('fit_pct')
+                if type(fit) in (int, float) and not isinstance(fit, bool) and math.isfinite(fit) and 0 <= fit <= 100:
+                    meta.append(f'本機適配 {fit:.0f}%')
+                detail_text = '[' + ', '.join(core) + ']' + ('，' + '，'.join(meta) if meta else '') + evidence
+                teams.append(('陣容 ' + title, detail_text))
             if len(teams) > 1:
                 add('team', '比較裝備、轉陣成本、羈絆與目標，優先考慮哪組核心？', teams)
-        detail = payload.get('default_detail') or {}
+        detail = payload.get('default_detail') if type(payload.get('default_detail')) is dict else {}
         if mode == 'locked':
-            schedule = detail.get('tempo_plan') or {}
-            state['local_plan'] = {'pace': detail.get('pace_badge'), 'levels': schedule.get('level_line'),
-                                   'roll': schedule.get('roll_line'), 'current': detail.get('pacing_hint')}
+            pace = detail.get('pace_badge')
+            local_plan = _safe_local_plan(cat, stage, level_i, gold_i, pace)
+            if local_plan:
+                state['local_plan'] = local_plan
             crafts = []
-            for it in (detail.get('craftable_now') or [])[:4]:
-                if not it.get('id'):
+            raw_crafts = detail.get('craftable_now') if isinstance(detail.get('craftable_now'), (list, tuple)) else ()
+            for it in raw_crafts[:4]:
+                if type(it) is not dict:
                     continue
-                title = name(it['id'])
-                recipe = ' + '.join(name(uid) for uid in it.get('component_ids') or [])
-                carrier = cat.resolve(it.get('for_unit'), 'champions') if it.get('for_unit') else None
-                role = it.get('role') or ''
-                carrier_name = name(carrier) if carrier else ''
+                title = _known_name(cat, 'items', it.get('id'))
+                if not title:
+                    continue
+                raw_components = it.get('component_ids') if isinstance(it.get('component_ids'), (list, tuple)) else ()
+                comp_ids = [uid for uid in raw_components
+                            if type(uid) is str and uid in ((cat.entities or {}).get('items') or {})]
+                recipe = ' + '.join(name(uid) for uid in comp_ids)
+                carrier = None
+                if type(it.get('for_unit')) is str:
+                    resolved = cat.resolve(it.get('for_unit'), 'champions')
+                    carrier = _known_name(cat, 'champions', resolved)
+                role = it.get('role') if type(it.get('role')) is str and it.get('role') in JEV_ROLE_VALUES else ''
+                carrier_name = carrier or ''
                 label = '合成 ' + title + (' → ' + carrier_name if carrier_name else '')
-                crafts.append((label, f'{recipe} 合成 {title}，預定給 {role} {carrier_name}'))
+                desc = f'{recipe} 合成 {title}' + (f'，預定給 {role} {carrier_name}'.rstrip() if (role or carrier_name) else '')
+                crafts.append((label, desc))
             if crafts:
                 add('craft', '哪個合成選項最有利於目前的鎖定陣容？', crafts + [('保留散件', '等待核心裝備')])
-        actions = tempo_options(state)
+        actions = tempo_options({'level': level_i, 'gold': gold_i,
+                                 'xp_to_next_level': state.get('xp_to_next_level')})
         if len(actions) > 1:
             add('tempo', '選出本回合最符合陣容節奏的第一步。先對照目前階段與升級節點，再比較升級後餘額、核心星等及搜牌時機。未出現在統計中不代表缺少，勿假設血量或連敗。', actions)
     if not questions:
         return None
-    safe_state = {key: value for key, value in state.items() if key in JEV_STATE_ALLOWLIST}
+    safe_state = _filtered_state(cat, state)
     return {'model': 'jev-latest', 'state': safe_state, 'questions': questions}, labels
 
 
@@ -465,7 +874,14 @@ class Advisor:
             return cls()
         return None
 
+    def invalidate(self):
+        """Invalidate in-flight/visible answers without clearing the same-match request budget."""
+        self.match = object()
+        self.current = self.visible = None
+        self.last_scan = None
+
     def reset(self):
+        """Start a genuinely new match epoch and its fresh 24-request budget."""
         self.match = object()
         self.used = 0
         self.sent = set()
@@ -511,10 +927,12 @@ class Advisor:
             match, key, started = token
             if status in ('http_401', 'http_403', 'http_451'):
                 self.blocked = True
+                self.visible = None
                 self.notice = ('Jev 目前未在此地區提供服務，已使用本機建議。' if status == 'http_451'
                                else 'Jev 授權失敗，已使用本機建議。')
             elif status == 'proxy_config':
                 self.blocked = True
+                self.visible = None
                 self.notice = 'Jev 代理配置／設定錯誤（空白、編碼或格式無效），已停止雲端請求，請檢查代理設定。'
             elif status == 'proxy_error':
                 self.notice = 'Jev 代理連線失敗，不會改走直連。'
@@ -537,26 +955,55 @@ class Advisor:
             return None
         return review
 
-    def _build_identity(self, scan, payload, owned, goal, target, review):
+    @staticmethod
+    def _memory_version(match_memory):
+        if match_memory is None:
+            return None
+        version = getattr(match_memory, 'version', None)
+        if callable(version):
+            try:
+                value = version()
+            except Exception:
+                return None
+            if isinstance(value, (tuple, list)):
+                return tuple(value)
+        generation = getattr(match_memory, 'generation', None)
+        return generation if type(generation) is int else None
+
+    def _build_identity(self, scan, payload, owned, goal, target, review, *, match_memory=None):
         """Build the dedupe/cooldown identity from only the fields that can reach a request."""
         mode = payload.get('mode')
-        offers = tuple(i.get('id') for i in payload.get('items', [])[:3])
-        crafts = tuple(i.get('id') for i in (payload.get('default_detail') or {}).get('craftable_now') or [])
-        stage = scan.get('stage') or ''
-        gold = scan.get('gold') or 0
+        raw_items = payload.get('items') if isinstance(payload.get('items'), (list, tuple)) else ()
+        offers = tuple(i.get('id') for i in raw_items[:3]
+                       if type(i) is dict and type(i.get('id')) is str)
+        detail = payload.get('default_detail') if type(payload.get('default_detail')) is dict else {}
+        raw_crafts = detail.get('craftable_now') if isinstance(detail.get('craftable_now'), (list, tuple)) else ()
+        crafts = tuple(i.get('id') for i in raw_crafts
+                       if type(i) is dict and type(i.get('id')) is str)
+        stage = scan.get('stage') if type(scan.get('stage')) is str else ''
+        gold = scan.get('gold') if type(scan.get('gold')) is int else 0
+        level = scan.get('level') if type(scan.get('level')) is int else None
         remaining = experience(scan)
+        memory_version = self._memory_version(match_memory)
+        target_id = target.get('id') if isinstance(target, dict) else None
         if mode == 'augments':
             # The modal covers the HUD. Ignore OCR drift and local ranking order.
-            identity = (mode, stage, (target or {}).get('id'), goal, tuple(owned),
-                        tuple(sorted(x for x in offers if x)))
+            identity = (mode, stage, target_id, goal, tuple(owned),
+                        tuple(sorted(str(x) for x in offers if type(x) is str)), memory_version)
             return identity, mode, stage, gold, remaining, crafts
-        identity = (mode, scan.get('stage'), (target or {}).get('id'), goal, tuple(owned), offers, crafts,
-                    tuple(sorted(t['id'] for t in scan.get('traits') or [] if t.get('id') and t.get('active', True))),
-                    scan.get('level'), gold if gold < 10 else gold // 10 + 10, review[0] if review else None,
-                    tuple(sorted(scan.get('inventory_items') or ())), tuple(scan.get('roster_ids') or ()),
-                    tuple(sorted(scan.get('equipped_items') or ())))
+        traits = scan.get('traits') if isinstance(scan.get('traits'), (list, tuple)) else ()
+        inventory = scan.get('inventory_items') if isinstance(scan.get('inventory_items'), (list, tuple)) else ()
+        roster = scan.get('roster_ids') if isinstance(scan.get('roster_ids'), (list, tuple)) else ()
+        equipped = scan.get('equipped_items') if isinstance(scan.get('equipped_items'), (list, tuple)) else ()
+        identity = (mode, stage, target_id, goal, tuple(owned), offers, crafts,
+                    tuple(sorted(str(t['id']) for t in traits if type(t) is dict and type(t.get('id')) is str
+                                 and t.get('id') and t.get('active', True))),
+                    level, gold if gold < 10 else gold // 10 + 10, review[0] if review else None,
+                    tuple(sorted(str(x) for x in inventory if type(x) is str)),
+                    tuple(str(x) for x in roster if type(x) is str),
+                    tuple(sorted(str(x) for x in equipped if type(x) is str)))
         identity += (remaining, gold if remaining else None, tuple(sorted(roster_stars(scan).items())),
-                     bool(scan.get('roster_cached')))
+                     bool(scan.get('roster_cached')), memory_version)
         return identity, mode, stage, gold, remaining, crafts
 
     def _within_budget(self, now, mode, stage, identity):
@@ -598,7 +1045,7 @@ class Advisor:
         mode = payload.get('mode')
         review = self._review_for(scan, mode)
         identity, mode, stage, gold, remaining, crafts = self._build_identity(
-            scan, payload, owned, goal, target, review)
+            scan, payload, owned, goal, target, review, match_memory=match_memory)
         if identity != self.current:
             self.visible = None
             self.current = identity

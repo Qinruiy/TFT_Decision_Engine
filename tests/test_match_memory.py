@@ -5,14 +5,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
+import sys
+import tempfile
 import threading
+import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tft_assistant import jev
 from tft_assistant.data import DATA, DataStore
-from tft_assistant.match_memory import MatchMemory
+from tft_assistant.match_memory import ABANDON_REASONS, MatchMemory
 
 
 def _snapshot_tree(root: Path):
@@ -43,6 +46,9 @@ class MatchMemoryTests(unittest.TestCase):
         os.environ.pop("TDE_JEV_VISION", None)
         os.environ.pop("TYPESAFE_API_KEY", None)
         cls.catalog = DataStore().load()
+        cls._old_assets_root = os.environ.get("TDE_ASSETS_ROOT")
+        from scripts.offline_assets import ensure_test_assets
+        ensure_test_assets(cls.catalog)
 
     @classmethod
     def tearDownClass(cls):
@@ -52,6 +58,10 @@ class MatchMemoryTests(unittest.TestCase):
             after = pointer.read_bytes() if pointer.is_file() else None
             assert after == cls._current_json_before
         finally:
+            if cls._old_assets_root is None:
+                os.environ.pop("TDE_ASSETS_ROOT", None)
+            else:
+                os.environ["TDE_ASSETS_ROOT"] = cls._old_assets_root
             cls._env_patch.stop()
 
     def test_snapshot_recording_dedup_cap_and_compressed_summary(self):
@@ -107,19 +117,19 @@ class MatchMemoryTests(unittest.TestCase):
         self.assertEqual(abandoned[0]["comp"], "comp-a")
         self.assertEqual(abandoned[0]["reason"], "切换核心阵容")
 
-        self.assertTrue(memory.abandon_comp("comp-c", "同行太多", name="阵容C", stage="3-2"))
-        self.assertFalse(memory.abandon_comp("comp-c", "同行太多", name="阵容C", stage="3-2"))
-        self.assertFalse(memory.abandon_comp("comp-c", "变阵成本高", name="阵容C", stage="3-3"))
+        self.assertTrue(memory.abandon_comp("comp-c", "玩家排除同行", name="阵容C", stage="3-2"))
+        self.assertFalse(memory.abandon_comp("comp-c", "玩家排除同行", name="阵容C", stage="3-2"))
+        self.assertFalse(memory.abandon_comp("comp-c", "同行太多SECRET", name="阵容C", stage="3-3"))
         rows = [row for row in memory.export()["abandoned_comps"] if row["comp"] == "comp-c"]
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["reason"], "变阵成本高")
+        self.assertEqual(rows[0]["reason"], "原因未知")
         self.assertTrue(memory.reinstate_comp("comp-c"))
         self.assertFalse(memory.reinstate_comp("comp-c"))
 
-        self.assertTrue(memory.clear_core_comp(reason="主动解锁", stage="4-1"))
+        self.assertTrue(memory.clear_core_comp(reason="解除锁阵", stage="4-1"))
         self.assertIsNone(memory.export()["core_comp"])
         row_b = [row for row in memory.export()["abandoned_comps"] if row["comp"] == "comp-b"][0]
-        self.assertEqual(row_b["reason"], "主动解锁")
+        self.assertEqual(row_b["reason"], "解除锁阵")
         summary = memory.summary(max_chars=400)
         self.assertLessEqual(len(summary), 400)
         self.assertIn("abandoned=", summary)
@@ -158,11 +168,21 @@ class MatchMemoryTests(unittest.TestCase):
         self.assertEqual(ended[0], custom[0] + 1)
         self.assertFalse(memory.is_current(match_id="custom-match-id"))
 
+        # Invalidate rejects old tokens but preserves same-match memory data.
+        memory.begin_match()
+        memory.record_snapshot("2-1", hp=90, gold=10, level=4, now=1)
+        old_token = memory.token()
+        old_version = memory.version()
+        memory.invalidate()
+        self.assertFalse(memory.token_is_current(old_token))
+        self.assertNotEqual(memory.version(), old_version)
+        self.assertEqual(len(memory.export()["snapshots"]), 1)
+
         # Concurrent writers remain bounded and consistently sequenced.
         memory.begin_match()
         def writer(offset):
             for i in range(25):
-                memory.record_snapshot(f"2-{offset}", hp=50 - i, gold=i, level=4, now=i)
+                memory.record_snapshot(f"2-{offset + 1}", hp=50 - i, gold=i, level=4, now=i)
         threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
         for thread in threads:
             thread.start()
@@ -174,16 +194,19 @@ class MatchMemoryTests(unittest.TestCase):
     def test_jev_whitelist_summary_payload_and_mocked_request(self):
         memory = MatchMemory()
         memory.begin_match()
+        comp_id = self.catalog.pack["comps"][0]["id"]
+        other_id = self.catalog.pack["comps"][1]["id"]
+        aug_id = next(iter(self.catalog.entities["augments"]))
         memory.record_snapshot("4-2", hp=50, gold=42, level=8, streak=-1, now=1)
-        memory.record_augment("DA_CommerceCore", name="商業頭腦", stage="2-1")
-        memory.set_core_comp("comp-a", name="核心陣容A", stage="3-1")
-        memory.abandon_comp("comp-b", "同行太多", name="備選陣容B", stage="3-2")
+        memory.record_augment(aug_id, name="商業頭腦", stage="2-1")
+        memory.set_core_comp(comp_id, name="核心陣容A", stage="3-1")
+        memory.abandon_comp(other_id, "玩家排除同行", name="備選陣容B", stage="3-2")
         memory.record_snapshot("4-3", hp=44, gold=47, level=8, now=2)
 
         scan = dict(stage="4-2", level=8, gold=42, hp=50, chat="SECRET_CHAT", image="SECRET_IMAGE",
                     match="SECRET_ACCOUNT", log_raw="SECRET_LOG")
         with patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV": "1", "TYPESAFE_API_KEY": "test"}):
-            body, _labels = jev.plan(scan, {"mode": "locked"}, self.catalog, ["DA_CommerceCore"],
+            body, _labels = jev.plan(scan, {"mode": "locked"}, self.catalog, [aug_id],
                                      "placement", None, match_memory=memory)
         state = body["state"]
         self.assertIn("match_memory", state)
@@ -196,33 +219,42 @@ class MatchMemoryTests(unittest.TestCase):
             self.assertLessEqual(set(row) - jev.JEV_MEMORY_RECENT_ALLOWLIST, set())
         serialized = json.dumps(body, ensure_ascii=False)
         self.assertNotIn("SECRET", serialized)
+        self.assertNotIn("核心陣容A", serialized)
+        self.assertNotIn("商業頭腦", serialized)
         self.assertNotIn("assets", body)
         self.assertLessEqual(len(json.dumps(memory_state, ensure_ascii=False)), jev.JEV_MEMORY_MAX_CHARS)
         self.assertEqual(memory_state["generation"], memory.generation)
-        self.assertEqual(memory_state["core_comp"], "核心陣容A")
-        self.assertEqual(memory_state["augments"], ["商業頭腦"])
+        self.assertEqual(memory_state["core_comp"], comp_id)
+        self.assertEqual(memory_state["augments"], [aug_id])
 
-        # Extra/forged fields and overlong strings are dropped by the explicit allowlist projection.
+        # Extra/forged fields, nested objects, custom names and unknown values are dropped.
         forged = {
-            "generation": 2, "core_comp": "A" * 200, "screenshot": "SECRET",
-            "augments": ["x" * 200, "dup", "dup"],
-            "abandoned_comps": [{"comp": "c" * 200, "reason": "r" * 200, "account": "SECRET"}],
-            "recent": [{"stage": "4-2", "hp": 50, "gold": 42, "level": 8, "streak": -1,
-                        "trend": "hp-1", "log_raw": "SECRET"} for _ in range(10)],
+            "generation": 2, "core_comp": {"name": "SECRET_DICT"},
+            "screenshot": "SECRET", "augments": [{"id": aug_id}, "dup", "dup", "custom:secret"],
+            "abandoned_comps": [{"comp": other_id, "reason": "SECRET_REASON", "account": "SECRET"},
+                                {"comp": "custom:private", "reason": "玩家排除同行"},
+                                "not-a-dict"],
+            "recent": [{"stage": {"x": "SECRET"}, "hp": 50},
+                       {"stage": "4-2", "hp": {"v": 50}, "gold": True, "level": 8,
+                        "streak": -1, "trend": "SECRET", "log_raw": "SECRET"}],
             "logs": "SECRET",
         }
-        clean = jev.sanitize_match_memory(forged)
+        clean = jev.sanitize_match_memory(forged, self.catalog)
+        self.assertIsNotNone(clean)
         self.assertLessEqual(set(clean) - jev.JEV_MEMORY_ALLOWLIST, set())
-        self.assertNotIn("SECRET", json.dumps(clean, ensure_ascii=False))
-        self.assertLessEqual(len(json.dumps(clean, ensure_ascii=False)), jev.JEV_MEMORY_MAX_CHARS)
-        self.assertTrue(all(len(text) <= 48 for text in [clean["core_comp"], *clean["augments"]]))
+        serialized_clean = json.dumps(clean, ensure_ascii=False)
+        self.assertNotIn("SECRET", serialized_clean)
+        self.assertNotIn("custom:private", serialized_clean)
+        self.assertEqual(clean["abandoned_comps"], [{"comp": other_id, "reason": "原因未知"}])
+        self.assertLessEqual(len(serialized_clean), jev.JEV_MEMORY_MAX_CHARS)
+        self.assertEqual(clean["recent"], [{"stage": "4-2", "level": 8, "streak": -1}])
 
         # Without memory the field is absent, and with Jev off configured() stays None.
         with patch.dict(os.environ, {"TDE_TW": "1"}):
             os.environ.pop("TDE_JEV", None)
             os.environ.pop("TYPESAFE_API_KEY", None)
             self.assertIsNone(jev.Advisor.configured())
-            no_memory, _ = jev.plan(scan, {"mode": "locked"}, self.catalog, ["DA_CommerceCore"],
+            no_memory, _ = jev.plan(scan, {"mode": "locked"}, self.catalog, [aug_id],
                                     "placement", None)
             self.assertNotIn("match_memory", no_memory["state"])
             self.assertLessEqual(set(no_memory["state"]) - jev.JEV_STATE_ALLOWLIST, set())
@@ -238,7 +270,7 @@ class MatchMemoryTests(unittest.TestCase):
              patch.object(jev.threading, "Thread",
                           lambda target, args, **kw: SimpleNamespace(start=lambda: target(*args))):
             advisor = jev.Advisor(send)
-            advisor.advise(scan, {"mode": "locked"}, self.catalog, ["DA_CommerceCore"],
+            advisor.advise(scan, {"mode": "locked"}, self.catalog, [aug_id],
                            "placement", None, now=0, match_memory=memory)
         self.assertEqual(len(calls), 1)
         self.assertIn("match_memory", calls[0]["state"])
@@ -249,7 +281,7 @@ class MatchMemoryTests(unittest.TestCase):
              patch.object(jev.threading, "Thread",
                           lambda target, args, **kw: SimpleNamespace(start=lambda: target(*args))):
             advisor_plain = jev.Advisor(lambda body: calls_plain.append(body) or _answer())
-            advisor_plain.advise(scan, {"mode": "locked"}, self.catalog, ["DA_CommerceCore"],
+            advisor_plain.advise(scan, {"mode": "locked"}, self.catalog, [aug_id],
                                  "placement", None, now=0)
         self.assertEqual(len(calls_plain), 1)
         self.assertNotIn("match_memory", calls_plain[0]["state"])
@@ -257,24 +289,36 @@ class MatchMemoryTests(unittest.TestCase):
     def test_app_sync_helper_only_runs_with_match_memory_and_respects_resets(self):
         from tft_assistant.qt_ui.app import QtApp
 
-        dummy_disabled = SimpleNamespace(match_memory=None, owned_augments=["DA_CommerceCore"],
-                                         state=SimpleNamespace(target_comp=None),
-                                         excluded_comps={"comp-a"})
-        self.assertIsNone(QtApp._sync_jev_memory(dummy_disabled, self.catalog, {"stage": "4-2"}))
+        with patch.dict(os.environ, {"TDE_JEV": "1"}):
+            dummy_disabled = SimpleNamespace(match_memory=None, jev=object(), owned_augments=["DA_CommerceCore"],
+                                             state=SimpleNamespace(target_comp=None),
+                                             excluded_comps={"comp-a"})
+            self.assertIsNone(QtApp._sync_jev_memory(dummy_disabled, self.catalog, {"stage": "4-2"}))
 
-        comps = self.catalog.pack["comps"]
-        self.assertGreaterEqual(len(comps), 2)
-        first, second = comps[0]["id"], comps[1]["id"]
-        aug_id = next(iter(self.catalog.entities["augments"]))
-        memory = MatchMemory()
-        memory.begin_match()
-        dummy = SimpleNamespace(match_memory=memory, owned_augments=[aug_id],
-                                state=SimpleNamespace(target_comp=first),
-                                excluded_comps={second})
-        scan = {"stage": "4-2", "hp": 50, "gold": 42, "level": 8}
-        QtApp._sync_jev_memory(dummy, self.catalog, scan)
-        memory.record_snapshot(**scan)
-        QtApp._sync_jev_memory(dummy, self.catalog, scan)
+            comps = self.catalog.pack["comps"]
+            self.assertGreaterEqual(len(comps), 2)
+            first, second = comps[0]["id"], comps[1]["id"]
+            aug_id = next(iter(self.catalog.entities["augments"]))
+            memory = MatchMemory()
+            memory.begin_match()
+            dummy = SimpleNamespace(match_memory=memory, jev=object(), owned_augments=[aug_id],
+                                    state=SimpleNamespace(target_comp=first),
+                                    excluded_comps={second})
+            scan = {"stage": "4-2", "hp": 50, "gold": 42, "level": 8}
+            # Jev disabled/off or blocked must not update the memory.
+            dummy_disabled.jev = None
+            QtApp._sync_jev_memory(dummy_disabled, self.catalog, scan)
+            dummy.jev = SimpleNamespace(blocked=True)
+            QtApp._sync_jev_memory(dummy, self.catalog, scan)
+            self.assertEqual(memory.export()["snapshots"], [])
+            with patch.dict(os.environ, {"TDE_JEV": "0"}):
+                dummy.jev = object()
+                QtApp._sync_jev_memory(dummy, self.catalog, scan)
+                self.assertEqual(memory.export()["snapshots"], [])
+            dummy.jev = object()
+            QtApp._sync_jev_memory(dummy, self.catalog, scan)
+            memory.record_snapshot(**scan)
+            QtApp._sync_jev_memory(dummy, self.catalog, scan)
         exported = memory.export()
         self.assertEqual(len(exported["snapshots"]), 1)
         self.assertEqual([row["id"] for row in exported["augments"]], [aug_id])
@@ -286,12 +330,386 @@ class MatchMemoryTests(unittest.TestCase):
         old_token = memory.token()
         dummy.state.target_comp = second
         dummy.excluded_comps = set()
-        QtApp._sync_jev_memory(dummy, self.catalog, {"stage": "4-3", "hp": 44, "gold": 47, "level": 8})
+        with patch.dict(os.environ, {"TDE_JEV": "1"}):
+            QtApp._sync_jev_memory(dummy, self.catalog, {"stage": "4-3", "hp": 44, "gold": 47, "level": 8})
         abandoned = {row["comp"]: row["reason"] for row in memory.export()["abandoned_comps"]}
         self.assertEqual(abandoned.get(first), "切换锁阵目标")
         memory.begin_match()
         self.assertFalse(memory.is_current(*old_token))
         self.assertEqual(memory.export()["snapshots"], [])
+
+    def test_outbound_wire_body_drops_custom_names_and_nested_objects(self):
+        comp_id = self.catalog.pack["comps"][0]["id"]
+        other_id = self.catalog.pack["comps"][1]["id"]
+        aug_id = next(iter(self.catalog.entities["augments"]))
+        champion_ids = list(self.catalog.entities["champions"])
+        trait_ids = list(self.catalog.entities["traits"])
+        item_ids = list(self.catalog.entities["items"])
+
+        memory = MatchMemory()
+        memory.begin_match()
+        memory.record_snapshot("4-2", hp=50, gold=42, level=8, trend="SECRET_TREND", now=1)
+        memory.record_snapshot("2-1", hp=90, gold=10, level=4, trend={"x": "SECRET"}, now=2)
+        memory.record_augment(aug_id, name="私密海克斯SECRET", stage="2-1")
+        memory.set_core_comp(comp_id, name="私密核心阵容SECRET", stage="2-1")
+        memory.abandon_comp(other_id, "SECRET_REASON", name="私密备选SECRET")
+        memory.abandon_comp("custom:private", "玩家排除同行", name="SECRET_CUSTOM")
+        summary = memory.jev_summary()
+        self.assertNotIn("SECRET", json.dumps(summary, ensure_ascii=False))
+        self.assertNotIn("私密", json.dumps(summary, ensure_ascii=False))
+        self.assertEqual(summary["core_comp"], comp_id)
+        self.assertEqual(summary["augments"], [aug_id])
+
+        scan = {
+            "stage": "4-2", "level": 8, "gold": 42, "hp": 50,
+            "roster_ids": [champion_ids[0], {"name": "SECRET_NESTED"}, "未知自定义名字SECRET"],
+            "roster_stars": {champion_ids[0]: 2, "SECRET_KEY": 3, "bad": "SECRET"},
+            "traits": [{"id": trait_ids[0], "active": True},
+                       {"id": {"x": "SECRET"}, "active": True}, "SECRET_TRAIT"],
+            "equipped_items": [item_ids[0], {"id": "SECRET"}],
+            "inventory_items": [["SECRET"], item_ids[0]],
+            "chat": "SECRET_CHAT", "image": "SECRET_IMAGE", "match": "SECRET_ACCOUNT",
+            "log_raw": "SECRET_LOG",
+        }
+        payload = {
+            "mode": "locked",
+            "default_detail": {
+                "pace_badge": "自定义私密节奏SECRET",
+                "tempo_plan": {"level_line": "私密等级笔记SECRET", "roll_line": "SECRET_ROLL"},
+                "pacing_hint": "SECRET_PACING",
+                "craftable_now": [
+                    {"id": {"id": "SECRET"}, "for_unit": "SECRET_UNIT", "role": "SECRET",
+                     "component_ids": [{"x": "SECRET"}]},
+                    {"id": item_ids[0], "for_unit": "SECRET_UNIT", "role": "SECRET",
+                     "component_ids": [item_ids[0]]},
+                ],
+            },
+        }
+
+        conn = Mock()
+        conn.source_address = None
+        conn.timeout = 4
+        response = Mock(status=200)
+        response.read.return_value = json.dumps(_answer()).encode()
+        conn.getresponse.return_value = response
+        factory = Mock(return_value=conn)
+        with patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV": "1", "TYPESAFE_API_KEY": "test",
+                                     "TYPESAFE_API_PROXY": "direct"}), \
+             patch.object(jev.debug, "record", lambda *a, **kw: None), \
+             patch.object(jev.threading, "Thread",
+                          lambda target, args, **kw: SimpleNamespace(start=lambda: target(*args))), \
+             patch.object(jev.http.client, "HTTPSConnection", factory):
+            advisor = jev.Advisor(jev.request)
+            advisor.advise(scan, payload, self.catalog, [aug_id], "placement", None,
+                           now=0, match_memory=memory)
+            self.assertEqual(len(factory.call_args_list), 1)
+            body = json.loads(conn.request.call_args.args[2].decode("utf-8"))
+        serialized = json.dumps(body, ensure_ascii=False)
+        for secret in ("SECRET", "私密", "custom:private", "未知自定义"):
+            self.assertNotIn(secret, serialized)
+        self.assertLessEqual(set(body["state"]) - jev.JEV_STATE_ALLOWLIST, set())
+        mm = body["state"]["match_memory"]
+        self.assertEqual(mm["core_comp"], comp_id)
+        self.assertEqual(mm["augments"], [aug_id])
+        self.assertTrue(all(row["reason"] in ABANDON_REASONS for row in mm.get("abandoned_comps", [])))
+        self.assertTrue(all(row["comp"] in {comp_id, other_id} for row in mm.get("abandoned_comps", [])))
+        self.assertIn("local_plan", body["state"])
+        self.assertNotIn("SECRET", json.dumps(body["state"]["local_plan"], ensure_ascii=False))
+        self.assertTrue(all("SECRET" not in str(v) for v in body["state"].get("local_plan", {}).values()))
+
+        # Comps-mode payload injection through key_units/pace/fit_pct.
+        comps_payload = {"mode": "comps", "items": [
+            {"id": "custom:secret", "name": "SECRET_NAME",
+             "key_units": [{"id": champion_ids[0]}, {"id": {"x": "SECRET"}}],
+             "pace_badge": "SECRET_PACE", "fit_pct": {"secret": "SECRET"}},
+            {"id": "custom:secret2", "name": "SECRET_NAME2",
+             "key_units": [{"id": champion_ids[1]}], "pace_badge": "速8", "fit_pct": 88},
+        ]}
+        body_comps, labels_comps = jev.plan(scan, comps_payload, self.catalog, [], "win", None)
+        self.assertIsNotNone(body_comps)
+        comps_text = json.dumps(body_comps, ensure_ascii=False)
+        self.assertNotIn("SECRET", comps_text)
+        self.assertNotIn("custom:", comps_text)
+        self.assertIn("team", labels_comps)
+
+        # Augments-mode payload tags/fit_summary injection must not reach questions.
+        aug_ids = list(self.catalog.entities["augments"])
+        owned_ids = [aug_ids[0]]
+        choices = aug_ids[1:4]
+        aug_payload = {"mode": "augments", "items": [
+            {"id": cid, "tags": "SECRET_TAG", "fit_summary": "SECRET_SUMMARY",
+             "items": [{"secret": "SECRET"}]} for cid in choices
+        ]}
+        body_aug, labels_aug = jev.plan(scan, aug_payload, self.catalog, owned_ids, "win", None)
+        self.assertIsNotNone(body_aug)
+        aug_text = json.dumps(body_aug, ensure_ascii=False)
+        self.assertNotIn("SECRET", aug_text)
+        self.assertIn("augment", labels_aug)
+
+        # Wire guard fails closed on unexpected objects/nested structures before connecting.
+        with patch.object(jev.http.client, "HTTPSConnection") as never_connect:
+            with self.assertRaises(ValueError):
+                jev.request({"state": {"last_combat_roster": [{"x": "SECRET"}]}})
+            never_connect.assert_not_called()
+
+    def test_same_match_resets_preserve_24_request_budget(self):
+        from PySide6.QtWidgets import QApplication
+        from tft_assistant.overlay_model import DEFAULT_OVERLAY_PREFS
+        from tft_assistant.qt_ui.app import QtApp
+
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        calls = []
+
+        def send(body):
+            calls.append(body)
+            key = next(iter(body.get("questions") or {}), "tempo")
+            return _answer(key)
+
+        session = SimpleNamespace(match="match-budget", paused=False, phase="InGame", poll=lambda: None)
+        champions = list(self.catalog.entities["champions"])
+        aug_ids = list(self.catalog.entities["augments"])
+        with patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV": "1",
+                                     "TYPESAFE_API_KEY": "test"}), \
+             patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False), \
+             patch("tft_assistant.qt_ui.app.load_overlay_prefs", return_value=dict(DEFAULT_OVERLAY_PREFS)), \
+             patch("tft_assistant.qt_ui.app.save_overlay_prefs"), \
+             patch.object(QtApp, "save_strategy"), \
+             patch.object(QtApp, "_ensure_visual_assets", lambda self, catalog: None):
+            win = QtApp(start_hotkeys=False, session=session)
+            try:
+                for name in ("_auto_timer", "_shop_timer", "_drain_timer", "_aug_cursor_timer", "_update_timer"):
+                    timer = getattr(win, name, None)
+                    if timer:
+                        timer.stop()
+                win.jev = jev.Advisor(send)
+                win.match_memory = MatchMemory()
+                win.match_memory.begin_match()
+                now = 1000.0
+                with patch.object(jev.debug, "record", lambda *a, **kw: None), \
+                     patch.object(jev.threading, "Thread",
+                                  lambda target, args=(), **kw: SimpleNamespace(start=lambda: target(*args))):
+                    # 20 non-augment requests with repeated same-match manual/OCR/window resets.
+                    for i in range(20):
+                        win._reset_match_progress(reason=("user_new_match" if i % 3 == 0 else
+                                                         "auto_new_match" if i % 3 == 1 else "new_game_window"))
+                        scan = {"stage": "5-1", "level": 8, "gold": 42,
+                                "roster_ids": [champions[i], champions[i + 1]]}
+                        win.jev.advise(scan, {"mode": "locked"}, self.catalog, [], "placement", None,
+                                       now=now, match_memory=win.match_memory)
+                        now += 100.0
+                    self.assertEqual(len(calls), 20)
+                    self.assertEqual(win.jev.used, 20)
+                    # 4 augment requests (different stages to respect per-stage augment cap) reach the hard cap 24.
+                    for j, stage in enumerate(("5-1", "5-2", "5-3", "6-1")):
+                        win._reset_match_progress(reason="auto_new_match")
+                        choices = aug_ids[j * 3: j * 3 + 3]
+                        scan = {"stage": stage, "level": 8, "gold": 42,
+                                "roster_ids": [champions[30 + j]]}
+                        payload = {"mode": "augments", "items": [{"id": x} for x in choices]}
+                        win.jev.advise(scan, payload, self.catalog, [], "placement", None,
+                                       now=now, match_memory=win.match_memory)
+                        now += 100.0
+                    self.assertEqual(len(calls), 24)
+                    self.assertEqual(win.jev.used, 24)
+                    # Verify reset preserves budget and cooldown, then further attempts send nothing.
+                    used_before = win.jev.used
+                    next_before = win.jev.next_call
+                    backoff_before = win.jev.backoff
+                    win._reset_match_progress(reason="auto_new_match")
+                    self.assertEqual(win.jev.used, used_before)
+                    self.assertEqual(win.jev.next_call, next_before)
+                    self.assertEqual(win.jev.backoff, backoff_before)
+                    win.new_state()
+                    self.assertEqual(win.jev.used, 24)
+                    for j in range(5):
+                        win._reset_match_progress(reason="auto_new_match")
+                        scan = {"stage": "5-1", "level": 8, "gold": 42,
+                                "roster_ids": [champions[40 + j], champions[50 + j]]}
+                        win.jev.advise(scan, {"mode": "locked"}, self.catalog, [], "placement", None,
+                                       now=now, match_memory=win.match_memory)
+                        now += 100.0
+                    self.assertEqual(len(calls), 24)
+                    self.assertEqual(win.jev.used, 24)
+            finally:
+                win.close()
+                app.processEvents()
+
+    def test_log_discontinuity_keeps_same_match_budget_and_real_new_match_resets(self):
+        from tft_assistant.qt_ui.app import QtApp
+        from tft_assistant.tw_session import SessionTracker
+
+        def marker(phase, minute=10):
+            return (f"[2026.12.23-17.{minute:02}.19:315][ 45]TFT: [Client] "
+                    f"TFTLobbySubsystem_123: Entering LobbyState[ETFTLobbyState::{phase}]\r\n").encode()
+
+        with tempfile.TemporaryDirectory(prefix="tde-memory-log-") as td, \
+             patch.object(jev.debug, "record", lambda *a, **kw: None), \
+             patch.object(jev.threading, "Thread",
+                          lambda target, args, **kw: SimpleNamespace(start=lambda: target(*args))):
+            log = Path(td) / "TFT.log"
+            log.write_bytes(marker("InGame"))
+            tracker = SessionTracker(log)
+            tracker.poll()
+            initial_match, initial_epoch = tracker.match, tracker.match_epoch
+            self.assertIsNotNone(initial_match)
+            memory = MatchMemory()
+            memory.begin_match()
+            calls = []
+
+            def send(body):
+                calls.append(body)
+                key = next(iter(body.get("questions") or {}), "tempo")
+                return _answer(key)
+
+            advisor = jev.Advisor(send)
+            advisor.used = 13
+            advisor.next_call = 123.0
+            advisor.backoff = 45.0
+            advisor.augment_calls = {"5-1": 2}
+            fake = SimpleNamespace(
+                session=tracker, jev=advisor, match_memory=memory, capture_generation=0,
+                game_frames=Mock(), _shop_retry=False,
+                clear_board_scan=lambda: None, set_status=lambda text: None,
+                _save_active_match_state=lambda: None, _saw_lobby_gap=False,
+                _match_peak_stage=None, owned_augments=[], _reset_match_progress=Mock(),
+            )
+            # Mid-match log replacement/truncation must not start a new match epoch or clear budget.
+            log.write_bytes(marker("InGame", 11))
+            QtApp._poll_session(fake)
+            self.assertIsNotNone(tracker.match)
+            self.assertEqual(tracker.match_epoch, initial_epoch)
+            self.assertEqual(advisor.used, 13)
+            self.assertEqual(advisor.next_call, 123.0)
+            self.assertEqual(advisor.backoff, 45.0)
+            self.assertEqual(advisor.augment_calls, {"5-1": 2})
+            # Transient missing log file (OSError) preserves active match/budget too.
+            saved_path = tracker.path
+            tracker.path = Path(td) / "missing-TFT.log"
+            QtApp._poll_session(fake)
+            tracker.path = saved_path
+            self.assertEqual(advisor.used, 13)
+            self.assertEqual(tracker.match_epoch, initial_epoch)
+            # Real end-of-game then next InGame increments epoch and resets a new-match budget.
+            with log.open("ab") as stream:
+                stream.write(marker("EndOfGameSummary", 25))
+            QtApp._poll_session(fake)
+            self.assertTrue(tracker.paused)
+            self.assertEqual(advisor.used, 13)
+            with log.open("ab") as stream:
+                stream.write(marker("InGame", 32))
+            QtApp._poll_session(fake)
+            self.assertFalse(tracker.paused)
+            self.assertNotEqual(tracker.match, initial_match)
+            self.assertEqual(tracker.match_epoch, initial_epoch + 1)
+            self.assertEqual(advisor.used, 0)
+            self.assertEqual(advisor.backoff, 0)
+            self.assertEqual(advisor.next_call, 0)
+            fake._reset_match_progress.assert_called_once_with(reason="auto_new_match")
+            self.assertEqual(memory.export()["generation"], 3)
+            self.assertEqual(memory.token()[0], 3)
+            self.assertIsNotNone(tracker.match)
+
+    def test_async_late_result_rejected_and_final_overlay_displays_fresh_tip(self):
+        from PySide6.QtWidgets import QApplication
+        from tft_assistant import capture
+        from tft_assistant.overlay_model import DEFAULT_OVERLAY_PREFS
+        from tft_assistant.qt_ui.app import QtApp
+
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        tasks = []
+        answers = []
+
+        def hold_thread(target, args=(), **kw):
+            holder = SimpleNamespace(target=target, args=args)
+            holder.start = lambda: tasks.append((holder.target, holder.args))
+            return holder
+
+        def send(body):
+            answers.append(body)
+            key = next(iter(body.get("questions") or {}), "tempo")
+            return _answer(key)
+
+        session = SimpleNamespace(match="match-ui", paused=False, phase="InGame", poll=lambda: None)
+        champions = list(self.catalog.entities["champions"])
+        with patch.dict(os.environ, {"TDE_TW": "1", "TDE_JEV": "1",
+                                     "TYPESAFE_API_KEY": "test"}), \
+             patch("tft_assistant.qt_ui.app.DailyCompUpdater.due", return_value=False), \
+             patch("tft_assistant.qt_ui.app.load_overlay_prefs", return_value=dict(DEFAULT_OVERLAY_PREFS)), \
+             patch("tft_assistant.qt_ui.app.save_overlay_prefs"), \
+             patch.object(QtApp, "save_strategy"), \
+             patch.object(QtApp, "_ensure_visual_assets", lambda self, catalog: None), \
+             patch("tft_assistant.capture.is_foreground", return_value=True):
+            win = QtApp(start_hotkeys=False, session=session)
+            try:
+                for name in ("_auto_timer", "_shop_timer", "_drain_timer", "_aug_cursor_timer", "_update_timer"):
+                    timer = getattr(win, name, None)
+                    if timer:
+                        timer.stop()
+                win.jev = jev.Advisor(send)
+                win.match_memory = MatchMemory()
+                win.match_memory.begin_match()
+                win.windows = [capture.Window(1, "TFT", 2560, 1369)]
+                win.window_picker.clear()
+                win.window_picker.addItem("TFT · 2560×1369")
+                win.window_picker.setCurrentIndex(0)
+                win.overlay_manual_show = True
+                scan = {"stage": "4-2", "level": 8, "gold": 42,
+                        "roster_ids": [champions[0]], "equipped_items": [], "inventory_items": [],
+                        "traits": [], "recap_units": [], "shop_units": [None] * 5, "elapsed_ms": 80.0}
+                win.last_board_scan = scan
+                win.last_board_scan_time = time.monotonic()
+                win.jev.observe(scan, None)
+                with patch.object(jev.debug, "record", lambda *a, **kw: None), \
+                     patch.object(jev.threading, "Thread", hold_thread):
+                    # First request stays in flight.
+                    win.update_overlay()
+                    self.assertEqual(len(tasks), 1)
+                    self.assertEqual(win.jev.used, 1)
+                    self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                    # Exclude a comp in the same match while the request is in flight; memory revision changes.
+                    excluded = win._build_board_overlay_payload()["items"][0]["id"]
+                    version_before = win.match_memory.version()
+                    win.toggle_exclude_comp(excluded)
+                    self.assertNotEqual(win.match_memory.version(), version_before)
+                    # The old success callback arrives late: it must be rejected and never shown.
+                    target, args = tasks[0]
+                    target(*args)
+                    win.update_overlay()
+                    self.assertFalse((win.overlay._last_payload or {}).get("jev_tip"))
+                    tips = [w for w in win.overlay.findChildren(type(win.overlay.hud_label))
+                            if w.text().startswith("Jev ·")]
+                    self.assertEqual(tips, [])
+                    # A fresh request under the new memory version is dispatched and displayed in the final UI.
+                    fresh_scan = dict(scan, roster_ids=[champions[0], champions[1]])
+                    win.last_board_scan = fresh_scan
+                    win.last_board_scan_time = time.monotonic()
+                    win.jev.observe(fresh_scan, None)
+                    win.jev.backoff = 0
+                    win.jev.next_call = 0
+                    win.update_overlay()
+                    self.assertEqual(len(tasks), 2)
+                    target, args = tasks[-1]
+                    target(*args)
+                    win.update_overlay()
+                    self.assertTrue((win.overlay._last_payload or {}).get("jev_tip"))
+                    self.assertTrue(any(w.text().startswith("Jev ·")
+                                        for w in win.overlay.findChildren(type(win.overlay.hud_label))))
+                    # Late 451 rejection after same-match invalidation still blocks and clears UI tip.
+                    advisor = jev.Advisor(lambda body: (_ for _ in ()).throw(ConnectionError(451)))
+                    with patch.object(jev.threading, "Thread",
+                                      lambda target, args=(), **kw: SimpleNamespace(start=lambda: target(*args))):
+                        advisor.advise(dict(scan, stage="5-1"), {"mode": "locked"}, self.catalog, [],
+                                       "placement", None, now=0)
+                    self.assertEqual(advisor.used, 1)
+                    advisor.invalidate()
+                    self.assertEqual(advisor.used, 1)
+                    advisor._drain(40)
+                    self.assertTrue(advisor.blocked)
+                    self.assertFalse(advisor.visible)
+                    self.assertEqual(advisor.used, 1)
+            finally:
+                win.close()
+                app.processEvents()
 
     def test_production_assets_and_tracked_runtime_snapshot_untouched(self):
         before_assets = _snapshot_tree(DATA / "assets")
@@ -304,11 +722,11 @@ class MatchMemoryTests(unittest.TestCase):
             memory.begin_match()
             memory.record_snapshot("4-2", hp=50, gold=42, level=8)
             memory.record_augment("DA_CommerceCore", name="商業頭腦")
-            memory.set_core_comp("comp-a", name="陣容A")
-            memory.abandon_comp("comp-b", "同行太多", name="陣容B")
+            memory.set_core_comp("431000", name="陣容A")
+            memory.abandon_comp("431001", "玩家排除同行", name="陣容B")
             _ = memory.summary()
             _ = memory.jev_summary()
-            _ = jev.sanitize_match_memory(memory.jev_summary())
+            _ = jev.sanitize_match_memory(memory.jev_summary(), self.catalog)
             _catalog = DataStore().load()
             self.assertEqual(_snapshot_tree(DATA / "assets"), before_assets)
             if before_pointer is not None:

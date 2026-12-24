@@ -18,6 +18,8 @@ class SessionTracker:
         self.file_id = None
         self.phase = None
         self.match = None
+        # Increments only when a genuinely new match is confirmed (not on log gaps/recovery).
+        self.match_epoch = 0
 
     @property
     def paused(self):
@@ -28,9 +30,16 @@ class SessionTracker:
             with self.path.open('rb') as stream:
                 stat = os.fstat(stream.fileno())
                 if self.file_id != stat.st_ino or stat.st_size < self.offset:
-                    self.offset = 0
-                    self.phase = self.match = None
-                    self.file_id = stat.st_ino
+                    # Mid-match log rotation/truncation is a continuity gap, not proof of a new match:
+                    # keep the active match/phase and resume reading future appended lines from EOF.
+                    if self.match is not None:
+                        self.file_id = stat.st_ino
+                        self.offset = stat.st_size
+                        stream.seek(self.offset)
+                    else:
+                        self.offset = 0
+                        self.phase = self.match = None
+                        self.file_id = stat.st_ino
                 stream.seek(self.offset)
                 for line in stream:
                     if not line.endswith(b'\n'):
@@ -43,12 +52,14 @@ class SessionTracker:
                         continue
                     stamp, phase = (part.decode('ascii') for part in event.groups())
                     if phase == 'InGame':
-                        if self.phase != phase:
+                        if self.phase != phase and self.match is None:
                             self.match = stamp
+                            self.match_epoch += 1
                     else:
                         self.match = None
                     self.phase = phase
         except OSError:
-            # Unknown state leaves visual detection available, but cannot restore a save.
-            self.file_id = self.phase = self.match = None
+            # Transient log read failure while in a match must not clear the active match epoch.
+            if self.match is None:
+                self.file_id = self.phase = self.match = None
         return self.phase

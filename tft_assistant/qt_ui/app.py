@@ -2484,6 +2484,9 @@ class QtApp(QMainWindow):
         memory = getattr(self, 'match_memory', None)
         if not isinstance(memory, MatchMemory):
             return
+        jev = getattr(self, 'jev', None)
+        if jev is None or getattr(jev, 'blocked', False) or os.getenv('TDE_JEV') != '1':
+            return
         scan = scan or {}
         stage = scan.get('stage')
         memory.record_snapshot(stage=stage, hp=scan.get('hp'), gold=scan.get('gold'),
@@ -2524,9 +2527,16 @@ class QtApp(QMainWindow):
                 try:
                     target = find_comp(cat, self.state.target_comp) if self.state.target_comp else None
                     self._sync_jev_memory(cat, self.last_board_scan)
+                    memory = getattr(self, 'match_memory', None)
                     tip = self.jev.advise(self.last_board_scan, payload, cat, self.owned_augments,
                                           self.quick_lookup.goal(), target,
-                                          match_memory=getattr(self, 'match_memory', None))
+                                          match_memory=memory)
+                    if tip and isinstance(memory, MatchMemory):
+                        visible = getattr(self.jev, 'visible', None)
+                        if (isinstance(visible, tuple) and len(visible) >= 2
+                                and isinstance(visible[0], tuple)
+                                and visible[0][-1] != memory.version()):
+                            tip = ''
                     if self.jev.notice:
                         self.set_status(self.jev.notice)
                         self.jev.notice = ''
@@ -3277,14 +3287,33 @@ class QtApp(QMainWindow):
     def _poll_session(self):
         tracker = self.session
         previous, was_paused = tracker.match, tracker.paused
+        prev_epoch = getattr(tracker, 'match_epoch', None)
         tracker.poll()
         if (previous, was_paused) == (tracker.match, tracker.paused):
             return
-        if getattr(self, 'jev', None):
-            self.jev.reset()
+        epoch = getattr(tracker, 'match_epoch', None)
+        if type(prev_epoch) is int and type(epoch) is int:
+            new_match = bool(epoch != prev_epoch and tracker.match is not None)
+        else:
+            new_match = bool(tracker.match is not None and tracker.match != previous
+                             and not tracker.paused)
+        jev = getattr(self, 'jev', None)
+        if jev is not None:
+            invalidate = getattr(jev, 'invalidate', None)
+            if new_match:
+                reset = getattr(jev, 'reset', None)
+                if callable(reset):
+                    reset()
+            elif callable(invalidate):
+                invalidate()
         memory = getattr(self, 'match_memory', None)
-        if isinstance(memory, MatchMemory) and tracker.match != previous:
-            memory.begin_match()
+        if isinstance(memory, MatchMemory):
+            if new_match:
+                memory.begin_match()
+            else:
+                memory.invalidate()
+        if new_match:
+            self._new_match_epoch_applied = True
         debug.record('session.phase', phase=tracker.phase, paused=tracker.paused)
         if tracker.paused or tracker.match:
             self.capture_generation += 1
@@ -3300,6 +3329,7 @@ class QtApp(QMainWindow):
                 self._reset_match_progress(reason='auto_new_match')
                 self.clear_board_scan()
                 self.last_auto_board_attempt = 0.0
+        self._new_match_epoch_applied = False
 
     def auto_tick(self):
         if self.closed:
@@ -3364,11 +3394,17 @@ class QtApp(QMainWindow):
 
     def _reset_match_progress(self, reason="user_new_match"):
         """Reset per-match state (target comp, owned augments, excluded comps, collab, timeline)."""
-        if isinstance(getattr(self, 'jev', None), Advisor):
-            self.jev.reset()
-        memory = getattr(self, 'match_memory', None)
-        if isinstance(memory, MatchMemory):
-            memory.begin_match()
+        skip_epoch_invalidate = bool(getattr(self, '_new_match_epoch_applied', False))
+        self._new_match_epoch_applied = False
+        if not skip_epoch_invalidate:
+            jev = getattr(self, 'jev', None)
+            if jev is not None:
+                invalidate = getattr(jev, 'invalidate', None)
+                if callable(invalidate):
+                    invalidate()
+            memory = getattr(self, 'match_memory', None)
+            if isinstance(memory, MatchMemory):
+                memory.invalidate()
         self.state = GameState(season=self.catalog.season, patch=self.catalog.patch,
                                catalog_snapshot=self.catalog.snapshot) if self.catalog else GameState()
         self.owned_augments = []
