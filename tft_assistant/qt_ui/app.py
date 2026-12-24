@@ -2192,6 +2192,22 @@ class QtApp(QMainWindow):
     def _apply_board_scan(self, scan, catalog, restore, trigger):
         exit_version = scan.pop("_augment_view_exit_version", None) if isinstance(scan, dict) else None
         session_generation = scan.pop("_augment_session_generation", None) if isinstance(scan, dict) else None
+        current_exit_version = int(getattr(self, "_augment_view_exit_version", 0))
+        current_generation = int(getattr(self, "_augment_session_generation", 0))
+        stale_exit_scan = exit_version is not None and exit_version != current_exit_version
+        stale_session_generation = (
+            session_generation is not None and session_generation != current_generation
+        )
+        if stale_exit_scan or stale_session_generation:
+            # Discard a frame dispatched before an exit or session-generation invalidation
+            # before skip checks, Stage 1 cleanup, pending conversion or board progression.
+            debug.record("augment.stale_scan_ignored",
+                         stage=scan.get("stage") if isinstance(scan, dict) else None,
+                         trigger=trigger, source="frame",
+                         exit_version=exit_version, current_version=current_exit_version,
+                         session_generation=session_generation, current_generation=current_generation,
+                         stale_exit=stale_exit_scan, stale_generation=stale_session_generation)
+            return
         if self._should_skip_board_scan_frame(scan, trigger):
             self._pillar_confirm_votes.clear()
             return

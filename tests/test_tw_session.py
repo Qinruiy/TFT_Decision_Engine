@@ -1268,3 +1268,112 @@ def test_exited_old_stage_scan_late_does_not_clear_exit_marker(monkeypatch):
     assert "augment_choices" not in win.last_board_scan
     assert any(event == "augment.stale_scan_ignored" and kw.get("stale_exit") is True
                for event, kw in records)
+
+
+def _stale_drain_win(monkeypatch, *, exit_version, session_generation, stage="2-1"):
+    import time
+    from queue import Queue
+    from types import SimpleNamespace
+    from tft_assistant.qt_ui import app as app_module
+
+    records = []
+    monkeypatch.setattr(app_module.debug, "record", lambda event, **kw: records.append((event, kw)))
+    choices = ["DA_A", "DA_B", "DA_C"]
+    active = {
+        "choices": list(choices), "stage": "2-1", "session_id": "sess-frozen",
+        "exited": True, "frozen": True,
+        "clicked_slot": 1, "clicked_ts": 10.0, "click_locked": True,
+        "last_hover_slot": 1, "last_hover_ts": 10.0,
+        "hover_slot": 1, "hover_started_ts": 9.0,
+        "last_stable_slot": 1, "last_stable_ts": 10.0,
+        "last_reroll_click_ts": 0.0,
+    }
+    pending = {"choices": list(choices), "stage": "2-1",
+               "closed_at": time.monotonic(), "generation": session_generation}
+    votes = {"DA_A": 1}
+    state = SimpleNamespace(augments=[])
+
+    def _must_not_run(name):
+        def _boom(*args, **kwargs):
+            raise AssertionError(f"{name} must not run for stale frame")
+        return _boom
+
+    win = SimpleNamespace(
+        board_scan_results=Queue(), board_scan_busy=True, capture_generation=7, closed=False,
+        _set_busy_bar=lambda active_bar: None, hotkey=None,
+        drain_shop_scan=lambda: None, drain_aug_reroll_scan=lambda: None,
+        _drain_pillar_checks=lambda: None, drain_comp_updates=lambda: None,
+        drain_asset_sync=lambda: None, drain_release_check=lambda: None,
+        update_overlay=lambda: None,
+        _augment_view_exit_version=2, _augment_session_generation=5,
+        _augment_view_exited_stage="2-1",
+        _active_aug_session=active, _pending_aug_pick=pending,
+        _pillar_confirm_votes=votes, owned_augments=[], unlocked_champions=set(),
+        state=state, last_board_scan={"stage": stage},
+        _should_skip_board_scan_frame=_must_not_run("_should_skip_board_scan_frame"),
+        _update_match_progress_from_scan=_must_not_run("_update_match_progress_from_scan"),
+        _resolve_pending_augment_choice=_must_not_run("_resolve_pending_augment_choice"),
+        _finalize_board_scan=_must_not_run("_finalize_board_scan"),
+        _apply_augment_scan=_must_not_run("_apply_augment_scan"),
+    )
+    win._apply_board_scan = lambda scan, catalog, restore, trigger: QtApp._apply_board_scan(
+        win, scan, catalog, restore, trigger)
+    return win, active, pending, votes, state, records
+
+
+def test_drain_late_stage1_frame_from_stale_generation_changes_nothing(monkeypatch):
+    from tft_assistant.qt_ui import app as app_module
+
+    win, active, pending, votes, state, records = _stale_drain_win(
+        monkeypatch, exit_version=2, session_generation=4, stage="2-1",
+    )
+    late_stage1 = {
+        "stage": "1-2", "level": 2, "gold": 0, "traits": [], "equipped_items": [],
+        "inventory_items": [], "inventory_components": {}, "recap_units": [],
+        "shop_units": [None] * 5, "elapsed_ms": 10,
+        "_augment_view_exit_version": 2, "_augment_session_generation": 4,
+    }
+    win.board_scan_results.put((late_stage1, object(), 7, False, "hotkey", None))
+    QtApp.drain(win)
+    assert win.board_scan_busy is False
+    assert win._augment_view_exited_stage == "2-1"
+    assert win._augment_view_exit_version == 2
+    assert win._augment_session_generation == 5
+    assert win._active_aug_session is active and active["frozen"] is True
+    assert win._pending_aug_pick is pending
+    assert win._pillar_confirm_votes is votes and votes == {"DA_A": 1}
+    assert win.owned_augments == [] and win.unlocked_champions == set()
+    assert win.last_board_scan == {"stage": "2-1"}
+    assert state.augments == []
+    assert any(event == "augment.stale_scan_ignored" and kw.get("source") == "frame"
+               and kw.get("stale_generation") is True and kw.get("stale_exit") is False
+               for event, kw in records)
+
+
+def test_drain_late_cardless_frame_from_stale_exit_version_changes_nothing(monkeypatch):
+    from tft_assistant.qt_ui import app as app_module
+
+    win, active, pending, votes, state, records = _stale_drain_win(
+        monkeypatch, exit_version=1, session_generation=5, stage="2-1",
+    )
+    late_cardless = {
+        "stage": "2-1", "level": 5, "gold": 40, "traits": [], "equipped_items": [],
+        "inventory_items": [], "inventory_components": {}, "recap_units": [],
+        "shop_units": [None] * 5, "pillar_augments": ["DA_B"], "elapsed_ms": 10,
+        "_augment_view_exit_version": 1, "_augment_session_generation": 5,
+    }
+    win.board_scan_results.put((late_cardless, object(), 7, False, "hotkey", None))
+    QtApp.drain(win)
+    assert win.board_scan_busy is False
+    assert win._augment_view_exited_stage == "2-1"
+    assert win._augment_view_exit_version == 2
+    assert win._augment_session_generation == 5
+    assert win._active_aug_session is active and active["frozen"] is True
+    assert win._pending_aug_pick is pending
+    assert win._pillar_confirm_votes is votes and votes == {"DA_A": 1}
+    assert win.owned_augments == []
+    assert win.last_board_scan == {"stage": "2-1"}
+    assert state.augments == []
+    assert any(event == "augment.stale_scan_ignored" and kw.get("source") == "frame"
+               and kw.get("stale_exit") is True and kw.get("stale_generation") is False
+               for event, kw in records)
