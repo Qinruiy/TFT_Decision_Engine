@@ -32,6 +32,16 @@ from ..comp_library import CompLibrary
 from ..custom_comps import clone_from_existing_comp, delete_custom_comp, upsert_custom_comp
 from ..daily_update import DailyCompUpdater
 from ..data import DATA, DataStore, atomic_json
+from ..decision_pipeline import (
+    DecisionPipeline, Phase, capture_failure_hidden as _pipeline_capture_failure_hidden,
+    capture_failure_unresolved as _pipeline_capture_failure_unresolved,
+    decide_scan_interval, is_empty_lobby_frame as _is_empty_lobby_frame,
+    is_new_match_transition, is_suspected_scout_frame as _is_suspected_scout_frame,
+    jev_runtime_enabled as _pipeline_jev_runtime_enabled,
+    parse_stage_tuple as _parse_stage_tuple,
+    summarize_capture_protection_failures as _pipeline_summarize_capture_protection_failures,
+    sync_jev_match_memory,
+)
 from ..hotkeys import CaptureHotkey, load_hotkey_config
 from ..lookup import compare_augments, find_comp
 from ..match_memory import MatchMemory
@@ -69,83 +79,19 @@ from .widgets import PillToggle
 ASSISTANT_TITLES = (ui_text("云顶决策助手"), ui_text("云顶即时建议"), QUICK_LOOKUP_TITLE)
 
 
-def _parse_stage_tuple(stage):
-    parts = str(stage or "").strip().split("-")
-    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-        return int(parts[0]), int(parts[1])
-    return None
-
-
 _AUGMENT_SCAN_STAGES = frozenset({"1-4", "2-1", "2-2", "3-1", "3-2", "3-3", "4-1", "4-2", "4-3"})
 
 
-def _is_empty_lobby_frame(scan):
-    """Return True when a scan contains zero in-game HUD/board/shop/augment signals (loading/lobby)."""
-    if not isinstance(scan, dict):
-        return True
-    return (
-        scan.get("stage") is None
-        and scan.get("level") is None
-        and scan.get("gold") is None
-        and not any(scan.get("shop_units") or ())
-        and not (scan.get("traits") or ())
-        and not (scan.get("equipped_items") or ())
-        and not (scan.get("inventory_items") or ())
-        and not (scan.get("recap_units") or ())
-        and not (scan.get("augment_choices") or ())
-    )
-
-
-def _is_suspected_scout_frame(prev_scan, new_scan):
-    """Detect a sudden single-frame disjoint board caused by scouting an opponent's arena."""
-    if not isinstance(prev_scan, dict) or not isinstance(new_scan, dict):
-        return False
-    if new_scan.get("augment_choices"):
-        return False
-    prev_stage = prev_scan.get("stage")
-    new_stage = new_scan.get("stage")
-    if not prev_stage or not new_stage or prev_stage != new_stage:
-        return False
-    prev_traits = {t.get("id") for t in (prev_scan.get("traits") or ()) if t.get("id") and t.get("active")}
-    new_traits = {t.get("id") for t in (new_scan.get("traits") or ()) if t.get("id") and t.get("active")}
-    if len(prev_traits) >= 2 and len(new_traits) >= 2 and not (prev_traits & new_traits):
-        return True
-    prev_eq = {base_item_id(x) for x in (prev_scan.get("equipped_items") or ()) if x and "Component_" not in x}
-    new_eq = {base_item_id(x) for x in (new_scan.get("equipped_items") or ()) if x and "Component_" not in x}
-    if len(prev_eq) >= 2 and len(new_eq) >= 2 and not (prev_eq & new_eq):
-        return True
-    return False
-
-
-def is_new_match_transition(prev_scan, new_scan):
-    """Return True when a live scan clearly indicates the player entered a new TFT match."""
-    if not prev_scan or not new_scan:
-        return False
-    prev_st = _parse_stage_tuple(prev_scan.get("stage"))
-    new_st = _parse_stage_tuple(new_scan.get("stage"))
-    prev_lv = prev_scan.get("level")
-    new_lv = new_scan.get("level")
-    # Returning to Stage 1-x after reaching Stage 2-1+ or Level 5+ is unambiguously a new match.
-    if new_st is not None and new_st[0] == 1:
-        if (prev_st is not None and prev_st >= (2, 1)) or (isinstance(prev_lv, int) and prev_lv >= 5):
-            return True
-    # Jumping from Stage 3-1+ / Level 6+ directly to Stage 2-1 / 2-2 at low level (<=4) also means a new match.
-    if new_st in ((2, 1), (2, 2)) and isinstance(new_lv, int) and new_lv <= 4:
-        if (prev_st is not None and prev_st >= (3, 1)) or (isinstance(prev_lv, int) and prev_lv >= 6):
-            return True
-    # Even if Stage 1 OCR missed "1-1"/"1-2", dropping from Stage 2-2+ / Level 5+ to Level 1-3 is a new match,
-    # ONLY when the frame has no mid/late board signals (prevents single-frame carousel/VFX false resets at Stage 5+).
-    if new_st is None and isinstance(new_lv, int) and 1 <= new_lv <= 3:
-        if (prev_st is not None and prev_st >= (2, 2)) or (isinstance(prev_lv, int) and prev_lv >= 5):
-            has_completed_eq = any(
-                x and "Component_" not in str(x)
-                for x in (new_scan.get("equipped_items") or ())
-            )
-            active_traits = sum(1 for t in (new_scan.get("traits") or ()) if t.get("active"))
-            new_gold = new_scan.get("gold")
-            if not has_completed_eq and active_traits <= 1 and not (isinstance(new_gold, int) and new_gold >= 15):
-                return True
-    return False
+def _pipeline_for(app):
+    """Return the app's DecisionPipeline, creating/caching one for test doubles."""
+    data = getattr(app, "__dict__", None)
+    pipe = data.get("_decision_pipeline") if isinstance(data, dict) else None
+    if isinstance(pipe, DecisionPipeline):
+        return pipe
+    pipe = DecisionPipeline()
+    if isinstance(data, dict):
+        data["_decision_pipeline"] = pipe
+    return pipe
 
 
 class QtApp(QMainWindow):
@@ -195,8 +141,14 @@ class QtApp(QMainWindow):
         if self.jev is not None:
             self.match_memory = MatchMemory()
             self.match_memory.begin_match()
+        self._decision_pipeline = DecisionPipeline()
         if session is not None:
             session.poll()
+            self._decision_pipeline.set_session_state(
+                paused=bool(getattr(session, 'paused', False)),
+                uncertain=bool(getattr(session, 'uncertain', False)),
+                match_active=bool(getattr(session, 'match', None)),
+            )
             debug.record('session.phase', phase=session.phase, paused=session.paused)
         self._shop_retry = False
         self.capture_generation = 0
@@ -684,6 +636,9 @@ class QtApp(QMainWindow):
         self.quick_lookup_overlay.panel.set_update_status(text)
 
     def save_strategy(self):
+        # Never let headless offscreen unit tests write runtime config into production data/.
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
         atomic_json(DATA / "config/strategy.json", {"goal": self.state.comp_goal, "target": self.saved_target})
 
     def set_comp_goal(self, goal):
@@ -843,37 +798,14 @@ class QtApp(QMainWindow):
         }
 
     def _capture_failure_unresolved(self, entry):
-        widget = entry.get("widget") if isinstance(entry, dict) else entry
-        return getattr(widget, "excluded_from_capture", False) is not True
+        return _pipeline_capture_failure_unresolved(entry)
 
     def _capture_failure_hidden(self, entry):
-        if not isinstance(entry, dict):
-            return True
-        if not entry.get("hidden", True) or entry.get("hide_error"):
-            return False
-        widget = entry.get("widget")
-        return not self._widget_visible(widget) if widget is not None else True
+        return _pipeline_capture_failure_hidden(entry, self._widget_visible)
 
     def _summarize_capture_protection_failures(self, failures):
-        """Build one warning from per-window hide/protection state; emergency warnings win."""
-        labels = list(failures)
-        if not labels:
-            return ""
-        emergency = [label for label in labels if not self._capture_failure_hidden(failures[label])]
-        if emergency:
-            details = []
-            for label in emergency:
-                entry = failures[label]
-                error = entry.get("hide_error") or "窗口隐藏后仍可见（isVisible=True）"
-                details.append(f"{label}（{error}）")
-            hidden_ok = [label for label in labels if label not in emergency]
-            warning = ("警告：防截屏保护恢复失败（" + "、".join(labels)
-                       + "），且隐藏未受保护窗口失败（" + "、".join(details) + "）")
-            if hidden_ok:
-                warning += "；其余窗口已安全隐藏"
-            return warning + "；请立即关闭助手或检查系统权限。"
-        return ("警告：防截屏保护恢复失败（" + "、".join(labels)
-                + "），已隐藏未受保护的悬浮窗；请重启助手或检查系统权限。")
+        return _pipeline_summarize_capture_protection_failures(
+            failures, is_hidden=self._capture_failure_hidden)
 
     def _refresh_capture_protection_summary(self, *, announce=False, success_message=None,
                                             clear_message=None, recording_mode=False):
@@ -1840,6 +1772,7 @@ class QtApp(QMainWindow):
         self.last_augment_comparison = None
         self._last_shop_fingerprint = None
         self._shop_retry = False
+        _pipeline_for(self).reset_shop_retry()
         self.quick_lookup.clear_board_scan()
         self.quick_lookup_overlay.clear_board_scan()
         self.update_overlay()
@@ -1861,7 +1794,11 @@ class QtApp(QMainWindow):
         self._start_board_scan(frame, catalog, restore=False, trigger="import")
 
     def scan_current_board(self, trigger="button"):
-        if self.session and self.session.paused:
+        session = getattr(self, "session", None)
+        paused = bool(session and getattr(session, "paused", False))
+        uncertain = bool(session and getattr(session, "uncertain", False))
+        pipeline = _pipeline_for(self)
+        if not pipeline.capture_allowed(paused=paused, uncertain=uncertain):
             if trigger != 'auto':
                 self.set_status('当前在大厅或结算页面，进入对局后自动恢复扫描。')
             return
@@ -1923,7 +1860,11 @@ class QtApp(QMainWindow):
         self._last_game_hwnd = hwnd
 
     def _capture_board_visible(self, target, catalog, trigger, restore=False):
-        if self.closed or self.board_scan_busy or (self.session and self.session.paused):
+        session = getattr(self, "session", None)
+        paused = bool(session and getattr(session, "paused", False))
+        uncertain = bool(session and getattr(session, "uncertain", False))
+        if self.closed or self.board_scan_busy or not _pipeline_for(self).capture_allowed(
+                paused=paused, uncertain=uncertain):
             return
         self._handle_game_window_change(getattr(target, "handle", None))
         if trigger in ("hotkey", "overlay"):
@@ -1969,6 +1910,7 @@ class QtApp(QMainWindow):
 
     def _start_board_scan(self, image, catalog, restore=False, trigger="button", target=None):
         self.board_scan_busy = True
+        _pipeline_for(self).begin_ocr()
         self._set_busy_bar(True)
         generation = self.capture_generation
         want_augs = self._should_scan_augments(trigger)
@@ -2118,6 +2060,7 @@ class QtApp(QMainWindow):
     def _apply_board_scan(self, scan, catalog, restore, trigger):
         if self._should_skip_board_scan_frame(scan, trigger):
             return
+        _pipeline_for(self).begin_rule_decide()
         self._update_match_progress_from_scan(scan)
         stabilized, elapsed = self._stabilize_board_scan(scan, trigger)
         if stabilized.get("augment_choices"):
@@ -2127,31 +2070,28 @@ class QtApp(QMainWindow):
         self._finalize_board_scan(stabilized, catalog, restore, elapsed, trigger)
 
     def _should_skip_board_scan_frame(self, scan, trigger):
-        # 1) Loading-screen / lobby empty frame backoff (avoid wasting CPU & polluting logs)
-        if trigger == "auto" and _is_empty_lobby_frame(scan):
-            self._empty_scan_streak += 1
-            if self._empty_scan_streak >= 2:
-                self._saw_lobby_gap = True
-                debug.record("board.idle_frame_skipped", streak=self._empty_scan_streak,
-                             elapsed_ms=scan.get("elapsed_ms", 0))
-                return True
-        else:
-            self._empty_scan_streak = 0
-
-        # 2) Scout (viewing opponent board) 2-frame anti-pollution guard on auto scans
-        now_ts = time.monotonic()
-        if trigger == "auto" and _is_suspected_scout_frame(self.last_board_scan, scan):
-            if not self._pending_scout_ts or (now_ts - self._pending_scout_ts) > 12.0:
-                self._pending_scout_ts = now_ts
-                debug.record(
-                    "board.scout_frame_ignored",
-                    stage=scan.get("stage"),
-                    traits=[t.get("name") for t in (scan.get("traits") or ()) if t.get("active")],
-                )
-                return True
-        self._pending_scout_ts = 0.0
-
-        return False
+        # Self-verify guard (empty lobby backoff + scout 2-frame anti-pollution) delegated to pipeline.
+        decision = _pipeline_for(self).verify_frame(
+            scan, trigger, self.last_board_scan,
+            now_ts=time.monotonic(),
+            empty_streak=getattr(self, "_empty_scan_streak", 0),
+            pending_scout_ts=getattr(self, "_pending_scout_ts", 0.0),
+        )
+        self._empty_scan_streak = decision.empty_streak
+        self._pending_scout_ts = decision.pending_scout_ts
+        if decision.saw_lobby_gap:
+            self._saw_lobby_gap = True
+        if decision.record_empty:
+            elapsed = scan.get("elapsed_ms", 0) if isinstance(scan, dict) else 0
+            debug.record("board.idle_frame_skipped", streak=self._empty_scan_streak, elapsed_ms=elapsed)
+        elif decision.record_scout:
+            debug.record(
+                "board.scout_frame_ignored",
+                stage=scan.get("stage") if isinstance(scan, dict) else None,
+                traits=[t.get("name") for t in ((scan.get("traits") or ()) if isinstance(scan, dict) else ())
+                        if isinstance(t, dict) and t.get("active")],
+            )
+        return decision.skip
 
     def _update_match_progress_from_scan(self, scan):
         prev_ref = dict(self.last_board_scan or {})
@@ -2481,40 +2421,34 @@ class QtApp(QMainWindow):
 
     def _jev_runtime_enabled(self):
         """Single runtime gate for Jev memory sync and outbound advice."""
-        jev = getattr(self, 'jev', None)
-        return (jev is not None and not getattr(jev, 'blocked', False)
-                and os.getenv('TDE_JEV') == '1')
+        return _pipeline_jev_runtime_enabled(getattr(self, 'jev', None), os.getenv('TDE_JEV'))
 
     def _sync_jev_memory(self, catalog, scan):
         """Update Jev-only match memory; never called unless Jev is enabled."""
         memory = getattr(self, 'match_memory', None)
-        if not isinstance(memory, MatchMemory):
+        if not isinstance(memory, MatchMemory) or not QtApp._jev_runtime_enabled(self):
             return
-        if not QtApp._jev_runtime_enabled(self):
-            return
-        scan = scan or {}
-        stage = scan.get('stage')
-        memory.record_snapshot(stage=stage, hp=scan.get('hp'), gold=scan.get('gold'),
-                               level=scan.get('level'), streak=scan.get('streak'))
-        names = {aid: (catalog.display_name(aid) if catalog else aid) for aid in self.owned_augments}
-        memory.sync_augments(list(self.owned_augments), names)
-        if self.state.target_comp:
-            comp = find_comp(catalog, self.state.target_comp) if catalog else None
-            comp_name = (comp or {}).get('name') or self.state.target_comp
-            memory.set_core_comp(self.state.target_comp, name=comp_name, stage=stage,
-                                 abandon_reason='切换锁阵目标')
-        else:
-            memory.clear_core_comp(reason='解除锁阵', stage=stage)
-        for cid in sorted(self.excluded_comps):
-            comp = find_comp(catalog, cid) if catalog else None
-            memory.abandon_comp(cid, '玩家排除同行', name=(comp or {}).get('name') or cid, stage=stage)
+        sync_jev_match_memory(
+            memory, catalog, scan, owned_augments=self.owned_augments,
+            target_comp=self.state.target_comp, excluded_comps=self.excluded_comps,
+            find_comp=find_comp,
+        )
 
     def update_overlay(self):
         if not self.overlay or self.closed:
             return
+        session = getattr(self, "session", None)
+        paused = bool(session and getattr(session, "paused", False))
+        uncertain = bool(session and getattr(session, "uncertain", False))
+        pipeline = _pipeline_for(self)
+        pipeline.set_session_state(
+            paused=paused, uncertain=uncertain,
+            match_active=bool(session and getattr(session, "match", None)),
+            phase=None,
+        )
         index = self.window_picker.currentIndex()
         win_obj = self.windows[index] if 0 <= index < len(self.windows) else None
-        active = bool(win_obj and capture.is_foreground(win_obj) and not (self.session and self.session.paused))
+        active = bool(win_obj and capture.is_foreground(win_obj) and not paused)
         if active and self.overlay_manual_show:
             # Once the game window is in the foreground, hand visibility back to automatic tracking.
             self.overlay_manual_show = False
@@ -2525,27 +2459,43 @@ class QtApp(QMainWindow):
         )
         should_show = bool((active or self.overlay_manual_show) and self.overlay_enabled and not hiding_for_capture)
         payload = self._build_board_overlay_payload()
+        jev_triggered = False
         if payload:
-            if (QtApp._jev_runtime_enabled(self) and should_show and active and self.session.match
-                    and self.last_board_scan and self.jev.live is self.last_board_scan
-                    and time.monotonic() - self.last_board_scan_time < 10):
+            last_scan = getattr(self, "last_board_scan", None)
+            jev = getattr(self, "jev", None)
+            last_scan_time = getattr(self, "last_board_scan_time", 0.0)
+            live = bool(last_scan is not None and jev is not None
+                        and getattr(jev, "live", None) is last_scan)
+            scan_age = (time.monotonic() - last_scan_time) if last_scan is not None else None
+            jev_decision = pipeline.decide_jev_trigger(
+                runtime_enabled=QtApp._jev_runtime_enabled(self),
+                uncertain=uncertain,
+                paused=paused,
+                should_show=should_show,
+                active=active,
+                has_match=bool(session and getattr(session, "match", None)),
+                live_scan_matches=live,
+                scan_age=scan_age,
+            )
+            if jev_decision.allowed:
+                jev_triggered = True
                 cat = self.ranking_catalog or self.catalog
                 try:
                     target = find_comp(cat, self.state.target_comp) if self.state.target_comp else None
-                    self._sync_jev_memory(cat, self.last_board_scan)
+                    self._sync_jev_memory(cat, last_scan)
                     memory = getattr(self, 'match_memory', None)
-                    tip = self.jev.advise(self.last_board_scan, payload, cat, self.owned_augments,
-                                          self.quick_lookup.goal(), target,
-                                          match_memory=memory)
+                    tip = jev.advise(last_scan, payload, cat, self.owned_augments,
+                                     self.quick_lookup.goal(), target,
+                                     match_memory=memory)
                     if tip and isinstance(memory, MatchMemory):
-                        visible = getattr(self.jev, 'visible', None)
+                        visible = getattr(jev, 'visible', None)
                         if (isinstance(visible, tuple) and len(visible) >= 2
                                 and isinstance(visible[0], tuple)
                                 and visible[0][-1] != memory.version()):
                             tip = ''
-                    if self.jev.notice:
-                        self.set_status(self.jev.notice)
-                        self.jev.notice = ''
+                    if jev.notice:
+                        self.set_status(jev.notice)
+                        jev.notice = ''
                     if tip:
                         payload = dict(payload, jev_tip=tip, signature=(payload.get('signature'), tip))
                 except Exception as err:
@@ -2582,6 +2532,16 @@ class QtApp(QMainWindow):
             if self.shop_highlight:
                 self.shop_highlight.update_highlights(None, [], enabled=False, game_active=False)
         self._refresh_capture_protection_after_overlay_update(should_show)
+        warning = getattr(self, "_capture_protection_warning", "")
+        render_result = pipeline.render(
+            rendered=bool(payload), should_show=should_show,
+            jev_triggered=jev_triggered, warning=warning,
+            payload_present=bool(payload),
+        )
+        try:
+            self._last_pipeline_render = render_result
+        except Exception:
+            pass
 
     def _refresh_capture_protection_after_overlay_update(self, should_show):
         """Recompute per-window protection status after every overlay refresh/show attempt."""
@@ -3108,7 +3068,11 @@ class QtApp(QMainWindow):
 
     def shop_tick(self):
         """Track shop changes for Stage 1 openers, locked comps, collab highlights, and augment hover."""
-        if self.closed or (self.session and self.session.paused):
+        session = getattr(self, "session", None)
+        paused = bool(session and getattr(session, "paused", False))
+        uncertain = bool(session and getattr(session, "uncertain", False))
+        pipeline = _pipeline_for(self)
+        if self.closed or not pipeline.capture_allowed(paused=paused, uncertain=uncertain, mark=False):
             return
         # Passively track which augment card the cursor hovers over while the 3-augment screen is open.
         if self._active_aug_session is not None:
@@ -3150,7 +3114,11 @@ class QtApp(QMainWindow):
         generation = self.capture_generation
         context = copy_context()
         previous_fp = self._last_shop_fingerprint
-        retry = self._shop_retry
+        retry = bool(pipeline.shop_retry_pending or getattr(self, "_shop_retry", False))
+        if retry:
+            # Consume the one-time empty-shop bypass before dispatching the worker.
+            pipeline.consume_shop_retry()
+            self._shop_retry = False
         grab = (self.game_frames.foreground_strip if getattr(win_obj, 'standalone', False)
                 else capture.capture_subrect)
 
@@ -3200,10 +3168,12 @@ class QtApp(QMainWindow):
                 self.detected_layout = "pvp"
                 real_shop_count = sum(1 for u in shop_units if u)
                 prev_real_count = 0
-                # Retry a transient blank once, even with an unchanged fingerprint.
+                # Retry a transient blank once, even with an unchanged fingerprint (pipeline-verified).
                 previous = (self.last_board_scan or {}).get('shop_units') or []
                 session = getattr(self, 'session', None)
-                self._shop_retry = bool(session and not any(shop_units) and any(previous))
+                shop_decision = _pipeline_for(self).verify_shop_ocr(
+                    shop_units, previous, session_active=bool(session))
+                self._shop_retry = shop_decision.retry_allowed
                 if self.last_board_scan is None:
                     self.last_board_scan = {
                         "stage": None, "level": None, "gold": None,
@@ -3295,50 +3265,58 @@ class QtApp(QMainWindow):
         previous, was_paused = tracker.match, tracker.paused
         prev_epoch = getattr(tracker, 'match_epoch', None)
         tracker.poll()
-        if (previous, was_paused) == (tracker.match, tracker.paused):
+        pipeline = _pipeline_for(self)
+        decision = pipeline.apply_session_change(
+            previous, was_paused, prev_epoch,
+            tracker.match, tracker.paused,
+            getattr(tracker, 'match_epoch', None),
+            bool(getattr(tracker, 'uncertain', False)),
+        )
+        if decision is None:
             return
-        epoch = getattr(tracker, 'match_epoch', None)
-        if type(prev_epoch) is int and type(epoch) is int:
-            new_match = bool(epoch != prev_epoch and tracker.match is not None)
-        else:
-            new_match = bool(tracker.match is not None and tracker.match != previous
-                             and not tracker.paused)
         jev = getattr(self, 'jev', None)
         if jev is not None:
             invalidate = getattr(jev, 'invalidate', None)
-            if new_match:
+            if decision.reset_budget:
                 reset = getattr(jev, 'reset', None)
                 if callable(reset):
                     reset()
-            elif callable(invalidate):
+            elif decision.invalidate_jev and callable(invalidate):
                 invalidate()
         memory = getattr(self, 'match_memory', None)
         if isinstance(memory, MatchMemory):
-            if new_match:
+            if decision.begin_memory:
                 memory.begin_match()
-            else:
+            elif decision.invalidate_memory:
                 memory.invalidate()
-        if new_match:
+        if decision.new_match:
             self._new_match_epoch_applied = True
-        uncertain = bool(getattr(tracker, 'uncertain', False))
         debug.record('session.phase', phase=tracker.phase, paused=tracker.paused)
-        if tracker.paused or tracker.match:
+        if decision.bump_generation:
             self.capture_generation += 1
             self.game_frames.close()
+        if decision.reset_shop_retry:
             self._shop_retry = False
-            if uncertain and tracker.match:
-                # Log unavailable while a match is still known: keep board/match context
-                # but stay paused so no requests are sent until the log recovers.
-                self.set_status('對局日誌暫時無法讀取，已暫停雲端建議與盤面掃描，恢復後繼續。')
-            elif tracker.paused:
-                # Keep the timeline available for review until the next game starts.
+            pipeline.reset_shop_retry()
+        if decision.uncertain_in_match:
+            # Log unavailable while a match is still known: keep board/match context
+            # but stay paused so no requests are sent until the log recovers.
+            self.set_status(decision.status)
+        elif decision.paused:
+            # Keep the timeline available for review until the next game starts.
+            if decision.save_active_state:
                 self._save_active_match_state()
+            if decision.set_lobby_gap:
                 self._saw_lobby_gap = True
+            if decision.clear_scan:
                 self.clear_board_scan()
-                self.set_status('已暂停大厅与结算页扫描，进入对局后自动恢复。')
-            elif new_match:
-                self._reset_match_progress(reason='auto_new_match')
+            if decision.status:
+                self.set_status(decision.status)
+        elif decision.reset_progress:
+            self._reset_match_progress(reason='auto_new_match')
+            if decision.clear_scan:
                 self.clear_board_scan()
+            if decision.reset_auto_attempt:
                 self.last_auto_board_attempt = 0.0
         self._new_match_epoch_applied = False
 
@@ -3347,7 +3325,7 @@ class QtApp(QMainWindow):
             return
         if self.session:
             self._poll_session()
-            if self.session.paused:
+            if getattr(self.session, "paused", False) or getattr(self.session, "uncertain", False):
                 return
         clock = time.monotonic()
         stream = self.game_frames
@@ -3371,20 +3349,11 @@ class QtApp(QMainWindow):
         awaiting = bool(self.session and cur_stage and pending.get('stage') == cur_stage
                         and clock - pending.get('closed_at', 0) < 55)
         confirming = awaiting and clock - pending['closed_at'] < 10
-        if confirming:
-            scan_interval = 1.0
-        elif self._active_aug_session is not None:
-            # Fast polling while 3-augment modal is open: catches rerolls & modal-close in ~1s instead of 5s!
-            has_blank_slot = any(not c for c in (self._active_aug_session.get("choices") or ()))
-            scan_interval = 0.75 if has_blank_slot else 1.2
-        elif in_artifact_modal:
-            scan_interval = 1.2
-        elif self._empty_scan_streak >= 3:
-            scan_interval = 6.5
-        elif cur_stage.startswith("1-"):
-            scan_interval = 3.0
-        else:
-            scan_interval = 5.0
+        scan_interval = decide_scan_interval(
+            confirming=confirming, active_aug_session=self._active_aug_session,
+            in_artifact_modal=in_artifact_modal,
+            empty_scan_streak=self._empty_scan_streak, stage=cur_stage,
+        )
         if (self.auto_board_scan and not self.board_scan_busy and not self.busy
                 and clock - self.last_auto_board_attempt >= scan_interval):
             # Yield briefly to active D-rolling so 5s scans never stall shop highlights,
@@ -3466,6 +3435,8 @@ class QtApp(QMainWindow):
         self._save_active_match_state()
         self.last_augment_comparison = None
         self._last_shop_fingerprint = None
+        self._shop_retry = False
+        _pipeline_for(self).reset_shop_retry()
         if self.shop_highlight:
             self.shop_highlight.update_highlights(None, [], enabled=False, game_active=False)
         self.quick_lookup.refresh_target()
