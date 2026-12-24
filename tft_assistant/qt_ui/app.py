@@ -80,6 +80,20 @@ ASSISTANT_TITLES = (ui_text("云顶决策助手"), ui_text("云顶即时建议")
 
 
 _AUGMENT_SCAN_STAGES = frozenset({"1-4", "2-1", "2-2", "3-1", "3-2", "3-3", "4-1", "4-2", "4-3"})
+_PENDING_AUG_CONFIRM_WINDOW_S = 120.0
+
+
+def _pending_confirmation_choices(pending, *, active_session=False, now=None):
+    """Return offered candidate ids while an unresolved augment pick may still be confirmed."""
+    if not isinstance(pending, dict):
+        return ()
+    if not active_session:
+        closed_at = pending.get("closed_at")
+        if isinstance(closed_at, (int, float)):
+            clock = time.monotonic() if now is None else float(now)
+            if clock - float(closed_at) > _PENDING_AUG_CONFIRM_WINDOW_S:
+                return ()
+    return tuple(c for c in (pending.get("choices") or ()) if c)
 
 
 def _pipeline_for(app):
@@ -1662,13 +1676,17 @@ class QtApp(QMainWindow):
     def exit_augment_view(self):
         """Exit the augment 3-choice or artifact 4-choice view on the overlay and return to comp recommendations."""
         self.last_augment_comparison = None
-        self._active_aug_session = None
+        # Only clear the display view here. Keep _active_aug_session so an augment pick that
+        # happened between scans is still resolved (or turned into a safe pending candidate)
+        # instead of being silently dropped before the next board scan.
+        kept_active = self._active_aug_session is not None
         if isinstance(self.last_board_scan, dict):
             self.last_board_scan.pop("augment_comparison", None)
             self.last_board_scan.pop("augment_choices", None)
             self.last_board_scan.pop("artifact_choices", None)
             self.last_board_scan.pop("armory_choices", None)
             self.last_board_scan.pop("armory_kind", None)
+        debug.record("augment.view_exited", kept_active=kept_active)
         self.update_overlay()
         self.set_status("已退出选项界面，回到当前盘面阵容推荐。")
 
@@ -1934,8 +1952,9 @@ class QtApp(QMainWindow):
         # while OCR is running, so the first board frame also needs these hints.
         pending = self._active_aug_session or self._pending_aug_pick or {}
         pillar_choices = ()
-        if self.session and pending and pending.get('stage') == (self.last_board_scan or {}).get('stage'):
-            pillar_choices = tuple(c for c in pending.get('choices', ()) if c)
+        if self.session and pending:
+            pillar_choices = _pending_confirmation_choices(
+                pending, active_session=pending is self._active_aug_session)
         if trigger != "auto":
             self.set_status("正在扫描当前盘面…")
         context = copy_context()
@@ -2993,9 +3012,14 @@ class QtApp(QMainWindow):
                 self._pillar_confirm_votes.clear()
                 return
             current = self.last_board_scan or {}
-            # Never confirm a pick from another round, even if the stabilizer
-            # retained an earlier icon. Leave manual correction available.
-            if not pending.get('stage') or pending['stage'] != current.get('stage'):
+            # Keep an unresolved pick eligible across the stage boundary (e.g. icons appear
+            # again on the next prep frame) but never beyond the bounded confirmation window.
+            if not pending.get('stage'):
+                self._pillar_confirm_votes.clear()
+                return
+            closed_at = pending.get('closed_at')
+            if (isinstance(closed_at, (int, float))
+                    and time.monotonic() - float(closed_at) > _PENDING_AUG_CONFIRM_WINDOW_S):
                 self._pillar_confirm_votes.clear()
                 return
             if in_combat:
@@ -3377,9 +3401,13 @@ class QtApp(QMainWindow):
             or (self.last_board_scan or {}).get("artifact_choices")
         )
         pending = self._pending_aug_pick or {}
-        awaiting = bool(self.session and cur_stage and pending.get('stage') == cur_stage
-                        and clock - pending.get('closed_at', 0) < 55)
-        confirming = awaiting and clock - pending['closed_at'] < 10
+        closed_at = pending.get('closed_at')
+        awaiting = bool(
+            self.session and pending.get('stage') and isinstance(closed_at, (int, float))
+            and clock - float(closed_at) <= _PENDING_AUG_CONFIRM_WINDOW_S
+            and _pending_confirmation_choices(pending, now=clock)
+        )
+        confirming = bool(awaiting and clock - float(closed_at) < 10)
         scan_interval = decide_scan_interval(
             confirming=confirming, active_aug_session=self._active_aug_session,
             in_artifact_modal=in_artifact_modal,

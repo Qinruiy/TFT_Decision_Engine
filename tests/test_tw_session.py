@@ -170,3 +170,165 @@ def test_tw_shop_real_ocr_variants(monkeypatch):
     assert _resolve_shop_champion('凱莎厂', catalog) == 'DA_Kaisa19'
     for text in ('凝', '凱', '1', 'KO', '_', ''):
         assert _resolve_shop_champion(text, catalog) is None
+
+
+def test_exit_augment_view_preserves_pending_pick_capture_and_pillar_confirms(monkeypatch):
+    from tft_assistant.qt_ui import app as app_module
+
+    records = []
+    monkeypatch.setattr(app_module.debug, "record", lambda event, **kw: records.append((event, kw)))
+    choices = ["DA_EarlyLearnings", "DA_HeartOfSteel", "DA_Pentakill19_GatheringStorm"]
+    session = {
+        "choices": list(choices), "stage": "2-1",
+        "clicked_slot": None, "clicked_ts": 0.0,
+        "last_stable_slot": 0, "last_stable_ts": 0.0,
+    }
+    win = SimpleNamespace(
+        session=object(), last_augment_comparison={"choice": "x"}, _active_aug_session=session,
+        _pending_aug_pick=None, _pillar_confirm_votes={}, owned_augments=[],
+        _user_removed_augments=set(),
+        last_board_scan={"stage": "2-1", "augment_choices": list(choices), "augment_comparison": {}},
+        state=SimpleNamespace(augments=[]), _last_auto_aug_round=None,
+        _save_active_match_state=lambda: None, last_direction_sig=("x",),
+        update_overlay=lambda: None, set_status=lambda message: None,
+    )
+    QtApp.exit_augment_view(win)
+    assert win.last_augment_comparison is None
+    assert win._active_aug_session is session
+    assert "augment_choices" not in win.last_board_scan
+    assert "augment_comparison" not in win.last_board_scan
+    assert any(event == "augment.view_exited" and kw.get("kept_active") for event, kw in records)
+
+    # Modal closed between scans: preserved session must resolve to a conservative pending pick.
+    QtApp._resolve_pending_augment_choice(win, {"pillar_augments": []})
+    assert win._active_aug_session is None
+    pending = win._pending_aug_pick
+    assert pending and pending["stage"] == "2-1"
+    assert set(pending["choices"]) == set(choices)
+    assert win.owned_augments == []
+    assert any(event == "augment.session_closed_unconfirmed" for event, _ in records)
+
+    # One pedestal frame is not enough; two consecutive frames confirm the unresolved pick.
+    QtApp._sync_pillar_augments(win, ["DA_HeartOfSteel"], object())
+    assert win.owned_augments == []
+    assert win._pillar_confirm_votes == {"DA_HeartOfSteel": 1}
+    QtApp._sync_pillar_augments(win, ["DA_HeartOfSteel"], object())
+    assert win.owned_augments == ["DA_HeartOfSteel"]
+    assert win._pending_aug_pick is None
+    assert any(event == "augment.pillar_confirmed" and kw.get("picked") == "DA_HeartOfSteel"
+               for event, kw in records)
+
+
+def test_pending_3_2_choice_confirms_after_stage_advance_within_window(monkeypatch):
+    import time
+    from tft_assistant.qt_ui import app as app_module
+
+    records = []
+    monkeypatch.setattr(app_module.debug, "record", lambda event, **kw: records.append((event, kw)))
+    choices = ["DA_SpiritOfRedemption", "DA_MoneyHungryPlus", "DA_HeroicGrabBagPlus"]
+    pending = {"choices": list(choices), "stage": "3-2", "closed_at": time.monotonic() - 67.0}
+    win = SimpleNamespace(
+        session=object(), _pending_aug_pick=pending, _pillar_confirm_votes={},
+        owned_augments=[], _user_removed_augments=set(),
+        last_board_scan={"stage": "3-3"},
+        state=SimpleNamespace(augments=[]), _last_auto_aug_round=None,
+        _save_active_match_state=lambda: None, last_direction_sig=None,
+    )
+    # Empty pedestal frames on 3-2 log diagnostics without fabricating a pick.
+    QtApp._sync_pillar_augments(win, [], object(), probe_slots=[])
+    assert win.owned_augments == []
+    assert win._pending_aug_pick is pending
+    assert any(event == "augment.confirm_check" and kw.get("matches") == [] for event, kw in records)
+
+    # Next prep (3-3) exposes the already-picked icon on the pedestal; two votes confirm it.
+    QtApp._sync_pillar_augments(win, ["DA_MoneyHungryPlus"], object())
+    assert win.owned_augments == []
+    QtApp._sync_pillar_augments(win, ["DA_MoneyHungryPlus"], object())
+    assert win.owned_augments == ["DA_MoneyHungryPlus"]
+    assert win._pending_aug_pick is None
+    assert any(event == "augment.confirm_check" and kw.get("matches") == ["DA_MoneyHungryPlus"]
+               for event, kw in records)
+    assert any(event == "augment.pillar_confirmed" and kw.get("picked") == "DA_MoneyHungryPlus"
+               for event, kw in records)
+
+
+def test_pending_confirmation_window_combat_and_uniqueness_guards(monkeypatch):
+    import time
+    from tft_assistant.qt_ui import app as app_module
+
+    records = []
+    monkeypatch.setattr(app_module.debug, "record", lambda event, **kw: records.append((event, kw)))
+    choices = ["DA_A", "DA_B", "DA_C"]
+    now = time.monotonic()
+
+    def make_win(age, owned=None):
+        return SimpleNamespace(
+            session=object(),
+            _pending_aug_pick={"choices": list(choices), "stage": "3-2", "closed_at": now - age},
+            _pillar_confirm_votes={}, owned_augments=list(owned or []),
+            _user_removed_augments=set(), last_board_scan={"stage": "3-3"},
+            state=SimpleNamespace(augments=[]), _last_auto_aug_round=None,
+            _save_active_match_state=lambda: None, last_direction_sig=None,
+        )
+
+    # Expired pending pick (>120s) never confirms even if icon is seen repeatedly.
+    expired = make_win(121.0)
+    for _ in range(3):
+        QtApp._sync_pillar_augments(expired, ["DA_B"], object())
+    assert expired.owned_augments == []
+    assert expired._pending_aug_pick is not None
+
+    # Combat remains off-limits even on own-board wait (avoids opponent pedestal confusion).
+    combat = make_win(67.0)
+    for _ in range(3):
+        QtApp._sync_pillar_augments(combat, ["DA_B"], object(), in_combat=True)
+    assert combat.owned_augments == []
+    assert combat._pillar_confirm_votes == {}
+
+    # Multiple distinct candidates matched at once never confirm.
+    ambiguous = make_win(5.0)
+    for _ in range(3):
+        QtApp._sync_pillar_augments(ambiguous, ["DA_B", "DA_C"], object())
+    assert ambiguous.owned_augments == []
+    assert ambiguous._pillar_confirm_votes == {}
+
+    # Already owned / user-removed candidates are excluded from offered_matches.
+    owned = make_win(5.0, owned=["DA_B"])
+    for _ in range(3):
+        QtApp._sync_pillar_augments(owned, ["DA_B"], object())
+    assert owned.owned_augments == ["DA_B"]
+
+    # Candidate hint helper keeps choices only inside the window (active session always keeps them).
+    assert app_module._pending_confirmation_choices(
+        {"choices": choices, "closed_at": now - 67.0}, now=now) == tuple(choices)
+    assert app_module._pending_confirmation_choices(
+        {"choices": choices, "closed_at": now - 121.0}, now=now) == ()
+    assert app_module._pending_confirmation_choices(
+        {"choices": ["A", ""], "closed_at": now - 121.0}, active_session=True, now=now) == ("A",)
+
+
+def test_start_board_scan_passes_cross_stage_pending_choices_as_pillar_hints(monkeypatch):
+    import time
+    from queue import Queue
+    from PIL import Image
+    from tft_assistant.qt_ui import app as app_module
+
+    scanner = Mock()
+    scanner.scan.return_value = {"stage": "3-3"}
+    win = SimpleNamespace(
+        board_scan_busy=False, capture_generation=1, _set_busy_bar=lambda visible: None,
+        _should_scan_augments=lambda trigger: True, session=object(),
+        _active_aug_session=None,
+        _pending_aug_pick={"choices": ["A", "B", "C"], "stage": "3-2",
+                           "closed_at": time.monotonic() - 67.0},
+        last_board_scan={"stage": "3-3"}, set_status=lambda message: None,
+        _get_board_scanner=lambda catalog: scanner,
+        board_scan_results=Queue(), jev=None,
+    )
+    monkeypatch.setattr(app_module.threading, "Thread",
+                        lambda target, **kw: SimpleNamespace(start=target))
+    catalog = object()
+    QtApp._start_board_scan(win, Image.new("RGB", (10, 10)), catalog, trigger="auto")
+    scan, returned_catalog, generation, restore, trigger, error = win.board_scan_results.get_nowait()
+    assert error is None and returned_catalog is catalog and trigger == "auto"
+    assert scanner.scan.call_args.kwargs["pillar_choices"] == ("A", "B", "C")
