@@ -441,6 +441,11 @@ class QtSchemeBTests(unittest.TestCase):
              patch.object(QtApp, "save_strategy", lambda self: None):
             win = QtApp(start_hotkeys=False)
             try:
+                # Isolate from any real foreground desktop window so background timers never
+                # start a live capture/OCR scan while this UI test asserts button states.
+                win._auto_timer.stop()
+                win._shop_timer.stop()
+                win.auto_board_scan = False
                 cat = win.ranking_catalog or win.catalog
                 aug_ids = list(cat.entities["augments"].keys())[:3]
                 scan = {

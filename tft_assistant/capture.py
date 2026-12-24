@@ -19,6 +19,78 @@ class Window:
     standalone: bool = False
 
 
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_USER32_SPECS = {
+    'EnumWindows': ([_WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL),
+    'GetWindowTextLengthW': ([wintypes.HWND], ctypes.c_int),
+    'GetWindowTextW': ([wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+    'IsWindowVisible': ([wintypes.HWND], wintypes.BOOL),
+    'GetClientRect': ([wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+    'GetWindowRect': ([wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+    'GetWindowThreadProcessId': ([wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+    'GetForegroundWindow': ([], wintypes.HWND),
+    'IsWindow': ([wintypes.HWND], wintypes.BOOL),
+    'IsIconic': ([wintypes.HWND], wintypes.BOOL),
+    'ClientToScreen': ([wintypes.HWND, ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+    'ShowWindow': ([wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+    'SetForegroundWindow': ([wintypes.HWND], wintypes.BOOL),
+    'GetDC': ([wintypes.HWND], wintypes.HDC),
+    'ReleaseDC': ([wintypes.HWND, wintypes.HDC], ctypes.c_int),
+    'PrintWindow': ([wintypes.HWND, wintypes.HDC, wintypes.UINT], wintypes.BOOL),
+}
+_DWMAPI_SPECS = {
+    'DwmFlush': ([], ctypes.c_long),
+    'DwmGetWindowAttribute': ([wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD], ctypes.c_long),
+}
+_GDI32_SPECS = {
+    'CreateCompatibleDC': ([wintypes.HDC], wintypes.HDC),
+    'CreateCompatibleBitmap': ([wintypes.HDC, ctypes.c_int, ctypes.c_int], wintypes.HBITMAP),
+    'SelectObject': ([wintypes.HDC, wintypes.HGDIOBJ], wintypes.HGDIOBJ),
+    'DeleteObject': ([wintypes.HGDIOBJ], wintypes.BOOL),
+    'DeleteDC': ([wintypes.HDC], wintypes.BOOL),
+    'GetDIBits': ([wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                   ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT], ctypes.c_int),
+}
+_KERNEL_SPECS = {
+    'CreateToolhelp32Snapshot': ([wintypes.DWORD, wintypes.DWORD], wintypes.HANDLE),
+    'Process32FirstW': ([wintypes.HANDLE, ctypes.c_void_p], wintypes.BOOL),
+    'Process32NextW': ([wintypes.HANDLE, ctypes.c_void_p], wintypes.BOOL),
+    'CloseHandle': ([wintypes.HANDLE], wintypes.BOOL),
+}
+
+
+def _configure_api(dll, specs):
+    """Apply 64-bit-safe Win32 signatures without failing on lightweight test doubles."""
+    for name, (argtypes, restype) in specs.items():
+        fn = getattr(dll, name, None)
+        if fn is None:
+            continue
+        try:
+            fn.argtypes = argtypes
+            fn.restype = restype
+        except (AttributeError, TypeError):
+            pass
+
+
+def _user32():
+    user = ctypes.windll.user32
+    _configure_api(user, _USER32_SPECS)
+    return user
+
+
+def _dwmapi():
+    dwm = ctypes.windll.dwmapi
+    _configure_api(dwm, _DWMAPI_SPECS)
+    return dwm
+
+
+def _hwnd_value(handle):
+    value = getattr(handle, 'value', handle)
+    if value is None:
+        return 0
+    return int(value)
+
+
 def _tft_pids():
     # Enumerate process names without opening the game process.
     class Entry(ctypes.Structure):
@@ -27,8 +99,8 @@ def _tft_pids():
             ('parent', wintypes.DWORD), ('priority', wintypes.LONG), ('flags', wintypes.DWORD),
             ('exe', wintypes.WCHAR * 260)]
 
-    kernel = ctypes.WinDLL('kernel32')
-    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    _configure_api(kernel, _KERNEL_SPECS)
     snapshot = kernel.CreateToolhelp32Snapshot(2, 0)
     pids = set()
     if snapshot == ctypes.c_void_p(-1).value:
@@ -48,24 +120,27 @@ def _tft_pids():
 
 
 def windows() -> list[Window]:
-    user = ctypes.windll.user32
+    user = _user32()
     result = []
     game_pids = _tft_pids() if os.getenv('TDE_TW') == '1' else set()
-    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-    @callback_type
+    @_WNDENUMPROC
     def visit(handle, _):
-        length = user.GetWindowTextLengthW(handle)
-        if length and user.IsWindowVisible(handle):
+        hwnd_value = _hwnd_value(handle)
+        if not hwnd_value:
+            return True
+        hwnd = wintypes.HWND(hwnd_value)
+        length = user.GetWindowTextLengthW(hwnd)
+        if length and user.IsWindowVisible(hwnd):
             buffer = ctypes.create_unicode_buffer(length + 1)
-            user.GetWindowTextW(handle, buffer, len(buffer))
+            user.GetWindowTextW(hwnd, buffer, len(buffer))
             rect = wintypes.RECT()
-            user.GetClientRect(handle, ctypes.byref(rect))
+            user.GetClientRect(hwnd, ctypes.byref(rect))
             if rect.right >= 800 and rect.bottom >= 500:
                 pid = wintypes.DWORD()
                 if game_pids:
-                    user.GetWindowThreadProcessId(wintypes.HWND(handle), ctypes.byref(pid))
-                result.append(Window(int(handle), buffer.value, rect.right, rect.bottom, pid.value in game_pids))
+                    user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                result.append(Window(hwnd_value, buffer.value, rect.right, rect.bottom, pid.value in game_pids))
         return True
 
     user.EnumWindows(visit, 0)
@@ -73,9 +148,9 @@ def windows() -> list[Window]:
 
 
 def foreground_handle():
-    user = ctypes.windll.user32
-    user.GetForegroundWindow.restype = wintypes.HWND
-    return user.GetForegroundWindow()
+    user = _user32()
+    value = _hwnd_value(user.GetForegroundWindow())
+    return value or None
 
 
 def resolve_target(selected: Window, available: list[Window], foreground: int | None) -> Window | None:
@@ -91,30 +166,28 @@ def resolve_target(selected: Window, available: list[Window], foreground: int | 
 def is_alive(window: Window) -> bool:
     if window is None or not getattr(window, "handle", None):
         return False
-    user = ctypes.windll.user32
+    user = _user32()
     return bool(user.IsWindow(wintypes.HWND(window.handle)))
 
 
 def is_foreground(window: Window) -> bool:
-    user = ctypes.windll.user32
+    user = _user32()
     return foreground_handle() == window.handle and not user.IsIconic(wintypes.HWND(window.handle))
 
 
 def activate(window: Window):
     """Called only after an explicit capture-button click, never by a timer."""
-    user = ctypes.windll.user32
+    user = _user32()
     handle = wintypes.HWND(window.handle)
     if not user.IsWindow(handle):
         raise ValueError("所选窗口已关闭，请刷新窗口列表")
-    user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user.SetForegroundWindow.argtypes = [wintypes.HWND]
     if user.IsIconic(handle):
         user.ShowWindow(handle, 9)  # SW_RESTORE
     user.SetForegroundWindow(handle)
 
 
 def _visible_capture(window: Window, width: int, height: int) -> Image.Image:
-    user = ctypes.windll.user32
+    user = _user32()
     if not is_foreground(window):
         from .hotkeys import CAPTURE_HOTKEY
         raise ValueError(f"采集已暂停：请切回所选游戏窗口，按 {CAPTURE_HOTKEY} 截图")
@@ -123,7 +196,7 @@ def _visible_capture(window: Window, width: int, height: int) -> Image.Image:
         raise ValueError("无法定位游戏画面，请刷新窗口列表后重试")
     # Wait for our compact advice window to finish hiding before reading pixels.
     try:
-        ctypes.windll.dwmapi.DwmFlush()
+        _dwmapi().DwmFlush()
     except (AttributeError, OSError):
         pass
     image = ImageGrab.grab(bbox=(point.x, point.y, point.x + width, point.y + height), all_screens=True)
@@ -137,7 +210,7 @@ def _visible_capture(window: Window, width: int, height: int) -> Image.Image:
 
 def capture_subrect(window: Window, rel_box: tuple[float, float, float, float]):
     """Fast foreground-only grab of a relative sub-rectangle (x0, y0, x1, y1). Returns (image, (w, h)) or (None, None)."""
-    user = ctypes.windll.user32
+    user = _user32()
     handle = wintypes.HWND(window.handle)
     if not user.IsWindow(handle) or user.IsIconic(handle) or not is_foreground(window):
         return None, None
@@ -221,8 +294,8 @@ class GameFrames:
                 raise ValueError('捕获服务已关闭')
             hwnd = wintypes.HWND(window.handle)
             bounds, origin = wintypes.RECT(), wintypes.POINT()
-            if (ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(bounds), ctypes.sizeof(bounds))
-                    or not ctypes.windll.user32.ClientToScreen(hwnd, ctypes.byref(origin))):
+            if (_dwmapi().DwmGetWindowAttribute(hwnd, 9, ctypes.byref(bounds), ctypes.sizeof(bounds))
+                    or not _user32().ClientToScreen(hwnd, ctypes.byref(origin))):
                 raise ValueError('无法确定游戏窗口边界')
             if self.target != window or self._closed.is_set():
                 self._stop()
@@ -241,7 +314,7 @@ class GameFrames:
         if not is_foreground(window):
             return None, None
         rect = wintypes.RECT()
-        if not ctypes.windll.user32.GetClientRect(wintypes.HWND(window.handle), ctypes.byref(rect)):
+        if not _user32().GetClientRect(wintypes.HWND(window.handle), ctypes.byref(rect)):
             return None, None
         w, h = rect.right, rect.bottom
         x, y, right, bottom = (round(v * scale) for v, scale in zip(rel_box, (w, h, w, h)))
@@ -278,7 +351,9 @@ def _capture_standalone(window, width, height):
 
 
 def capture(window: Window, foreground_only=False) -> Image.Image:
-    user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+    user = _user32()
+    gdi = ctypes.windll.gdi32
+    _configure_api(gdi, _GDI32_SPECS)
     handle = wintypes.HWND(window.handle)
     if not user.IsWindow(handle) or user.IsIconic(handle):
         raise ValueError("游戏窗口已关闭或最小化，请恢复窗口后重新选择")
@@ -289,18 +364,6 @@ def capture(window: Window, foreground_only=False) -> Image.Image:
         raise ValueError("窗口没有可捕获的画面")
     if foreground_only:
         return _visible_capture(window, width, height)
-    user.GetDC.restype = wintypes.HDC
-    gdi.CreateCompatibleDC.argtypes = [wintypes.HDC]
-    gdi.CreateCompatibleDC.restype = wintypes.HDC
-    gdi.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
-    gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-    gdi.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-    gdi.SelectObject.restype = wintypes.HGDIOBJ
-    gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-    gdi.DeleteDC.argtypes = [wintypes.HDC]
-    gdi.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
-    user.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
-    user.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
     if window.standalone:
         try:
             return _capture_standalone(window, width, height)

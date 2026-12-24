@@ -980,3 +980,102 @@ def test_overlay_hide_failure_is_not_swallowed_and_visible_stays_true(monkeypatc
     with pytest.raises(RuntimeError, match="popup hide failed"):
         overlay_module.QtDetailPopup.hide_popup(popup)
     assert popup.visible is True
+
+
+def test_win32_hwnd_signatures_are_64bit_safe_without_overflow():
+    import ctypes
+    from ctypes import wintypes
+    from tft_assistant import capture as cap
+    from tft_assistant import single_instance
+
+    real = ctypes.WinDLL("user32", use_last_error=True)
+    cap._configure_api(real, cap._USER32_SPECS)
+    assert real.GetWindowTextLengthW.argtypes == [wintypes.HWND]
+    assert real.GetWindowTextLengthW.restype is ctypes.c_int
+    assert real.GetWindowTextW.argtypes == [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    assert real.IsWindowVisible.argtypes == [wintypes.HWND]
+    assert real.GetClientRect.argtypes == [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    assert real.GetWindowThreadProcessId.argtypes == [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    assert real.EnumWindows.argtypes[0] is cap._WNDENUMPROC
+    assert real.GetForegroundWindow.restype is wintypes.HWND
+
+    # 64-bit HWND values above 2^31 must convert as c_void_p without OverflowError.
+    big = 0x0000000180001234
+    assert wintypes.HWND(big).value == big
+    assert real.GetWindowTextLengthW(wintypes.HWND(big)) == 0
+    assert real.GetWindowTextLengthW(big) == 0
+
+    real_single = ctypes.WinDLL("user32", use_last_error=True)
+    single_instance._configure_api(real_single, single_instance._USER32_SPECS)
+    assert real_single.GetWindowTextLengthW.argtypes == [wintypes.HWND]
+    assert real_single.EnumWindows.argtypes[0] is single_instance._WNDENUMPROC
+    assert real_single.GetForegroundWindow.restype is wintypes.HWND
+    assert real_single.GetWindowTextLengthW(big) == 0
+
+
+def test_windows_enumeration_passes_64bit_handle_through_callback(monkeypatch):
+    from types import SimpleNamespace
+
+    big = 0x0000000180001234
+    seen = []
+
+    class FakeUser:
+        def EnumWindows(self, callback, lparam):
+            seen.append(("enum", type(callback)))
+            callback(big, lparam)  # 64-bit HWND above 2^31
+            return 1
+
+        def GetWindowTextLengthW(self, hwnd):
+            assert isinstance(hwnd, __import__("ctypes").c_void_p)
+            assert hwnd.value == big
+            seen.append(("length", hwnd.value))
+            return 4
+
+        def IsWindowVisible(self, hwnd):
+            assert hwnd.value == big
+            return 1
+
+        def GetWindowTextW(self, hwnd, buf, length):
+            assert hwnd.value == big
+            buf.value = "TFT"
+            return 4
+
+        def GetClientRect(self, hwnd, ptr):
+            assert hwnd.value == big
+            ptr._obj.right, ptr._obj.bottom = 1920, 1080
+            return 1
+
+        def GetWindowThreadProcessId(self, hwnd, ptr):
+            assert hwnd.value == big
+            return 1
+
+    monkeypatch.delenv("TDE_TW", raising=False)
+    monkeypatch.setattr(capture.ctypes, "windll", SimpleNamespace(user32=FakeUser()), raising=False)
+    result = capture.windows()
+    assert [(w.handle, w.title, w.width, w.height) for w in result] == [(big, "TFT", 1920, 1080)]
+    assert ("enum", capture._WNDENUMPROC) in seen
+    assert ("length", big) in seen
+
+
+def test_real_enumwindows_and_single_instance_emit_no_ctypes_overflow_noise():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    code = (
+        "from tft_assistant import capture, single_instance\n"
+        "windows = capture.windows()\n"
+        "assert isinstance(windows, list)\n"
+        "assert single_instance.activate_existing_window('__tde_missing_window__') is False\n"
+        "print(len(windows))\n"
+    )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "OverflowError" not in proc.stderr
+    assert "Exception ignored" not in proc.stderr
+    assert int(proc.stdout.strip().splitlines()[-1]) >= 0
