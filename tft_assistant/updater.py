@@ -609,6 +609,47 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest().lower()
 
 
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def _header_value(headers, name: str):
+    """Read a response header case-insensitively, tolerating plain dict test doubles."""
+    if headers is None:
+        return None
+    try:
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value is not None:
+        return value
+    try:
+        for key, val in headers.items():
+            if str(key).lower() == name.lower():
+                return val
+    except Exception:
+        pass
+    return None
+
+
+def _parse_content_range(value) -> tuple[int, int, int | None] | None:
+    """Parse an HTTP Content-Range header ('bytes start-end/total'); return None when invalid."""
+    text = str(value or "").strip()
+    match = _CONTENT_RANGE_RE.fullmatch(text)
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total_raw = match.group(3)
+    if end < start:
+        return None
+    if total_raw == "*":
+        return start, end, None
+    total = int(total_raw)
+    if total <= 0 or end >= total:
+        return None
+    return start, end, total
+
+
 def download_release_zip(
     info: dict,
     dest_zip: Path,
@@ -677,10 +718,26 @@ def download_release_zip(
                         ctype = str(resp.headers.get("Content-Type") or "").lower()
                         if "text/html" in ctype:
                             raise UpdateNetworkError("节点返回了网页而非压缩包")
-                        hdr_len = resp.headers.get("Content-Length")
-                        if downloaded > 0 and status == 206:
-                            mode = "ab"
-                            if hdr_len and hdr_len.isdigit():
+                        hdr_len = _header_value(resp.headers, "Content-Length")
+                        if status == 206:
+                            content_range = _parse_content_range(
+                                _header_value(resp.headers, "Content-Range")
+                            )
+                            if content_range is None:
+                                raise UpdateIntegrityError(
+                                    "断点续传 206 响应缺少有效的 Content-Range，已中止更新"
+                                )
+                            cr_start, _cr_end, cr_total = content_range
+                            if cr_start != downloaded:
+                                raise UpdateIntegrityError(
+                                    f"断点续传起始偏移不匹配（本地 {downloaded}，服务器返回 {cr_start}），已中止更新"
+                                )
+                            mode = "ab" if downloaded > 0 else "wb"
+                            if downloaded == 0:
+                                hasher = hashlib.sha256()
+                            if cr_total is not None:
+                                total = cr_total
+                            elif hdr_len and hdr_len.isdigit():
                                 total = downloaded + int(hdr_len)
                         else:
                             # Fresh start (either initial request or mirror ignored Range header)
@@ -811,6 +868,43 @@ def _cmd_escape(value: str) -> str:
     return str(value).replace("%", "%%")
 
 
+def _validate_updater_path(value, label: str = "路径") -> str:
+    """Reject paths that cannot be safely passed to cmd.exe as batch variables."""
+    text = str(value)
+    if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text) or '"' in text:
+        raise UpdateIntegrityError(f"{label}包含非法字符（换行/控制字符/引号），已中止更新")
+    return text
+
+
+_SCRIPT_DIR_RE = re.compile(r"^script_[0-9a-f]{10}$")
+_LEGACY_SCRIPT_RE = re.compile(r"^apply_update_[0-9a-f]{10}\.cmd$")
+_SAFE_CMD_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.cmd$")
+_FIXED_SCRIPT_NAME = "apply_update.cmd"
+
+
+def _cleanup_stale_updater_artifacts(base_tmp: Path) -> None:
+    """Best-effort Python-side cleanup of old updater scripts under the controlled temp root."""
+    try:
+        if not base_tmp.is_dir():
+            return
+        for child in base_tmp.iterdir():
+            if child.is_dir() and _SCRIPT_DIR_RE.fullmatch(child.name):
+                shutil.rmtree(child, ignore_errors=True)
+            elif child.is_file() and _LEGACY_SCRIPT_RE.fullmatch(child.name):
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _trusted_system_cmd() -> str:
+    r"""Return the trusted Windows command interpreter under SystemRoot\System32."""
+    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return str(Path(system_root) / "System32" / "cmd.exe")
+
+
 def stage_and_build_updater_script(
     zip_path: Path,
     install_dir: Path,
@@ -822,33 +916,52 @@ def stage_and_build_updater_script(
     expected_sha256: str | None = None,
 ) -> dict:
     """Safely extract full or incremental patch zip to staging and generate an AV-friendly native UTF-8 .cmd updater."""
-    install_dir = Path(install_dir).resolve()
+    install_raw = _validate_updater_path(install_dir, "安装目录")
+    zip_raw = _validate_updater_path(zip_path, "更新包路径")
+    staging_raw = None
+    if staging_root is not None:
+        staging_raw = _validate_updater_path(staging_root, "临时更新目录")
     expected_sha = _clean_sha256(expected_sha256)
     if not expected_sha:
         raise UpdateIntegrityError("缺少或格式无效的 SHA-256 摘要，已中止安装")
+    install_dir = Path(install_raw).resolve()
+    _validate_updater_path(install_dir, "安装目录")
+    zip_path = Path(zip_raw)
+    _validate_updater_path(zip_path.resolve(), "更新包路径")
     if not install_dir.is_dir():
         raise UpdateError(f"目标安装目录不存在：{install_dir}")
-    if compute_file_sha256(Path(zip_path)) != expected_sha:
+    if compute_file_sha256(zip_path) != expected_sha:
         raise UpdateIntegrityError("SHA-256 校验不一致，已中止安装")
     _check_dir_writable(install_dir)
 
     root_prefix = validate_patch_zip(zip_path) if patch_mode else validate_portable_zip(zip_path)
-    base_tmp = Path(staging_root) if staging_root is not None else (Path(tempfile.gettempdir()) / "tde_update")
+    base_tmp = Path(staging_raw) if staging_raw is not None else (Path(tempfile.gettempdir()) / "tde_update")
+    base_tmp = base_tmp.resolve()
+    _validate_updater_path(base_tmp, "临时更新目录")
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_updater_artifacts(base_tmp)
     run_id = uuid.uuid4().hex[:10]
     staging_dir = base_tmp / f"staging_{run_id}"
+    script_dir = base_tmp / f"script_{run_id}"
+    script_path = script_dir / _FIXED_SCRIPT_NAME
+    for candidate, label in ((staging_dir, "解压目录"), (script_dir, "脚本目录"), (script_path, "更新脚本路径")):
+        _validate_updater_path(candidate, label)
+    script_dir.mkdir(parents=True, exist_ok=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         zf.extractall(staging_dir)
 
     payload_dir = (staging_dir / root_prefix) if root_prefix else staging_dir
+    _validate_updater_path(payload_dir, "更新包载荷目录")
     if not (payload_dir / "TDE.exe").is_file():
         raise UpdateError("解压后未找到 TDE.exe，已中止更新")
 
     wait_pid = int(pid if pid is not None else os.getpid())
-    script_path = base_tmp / f"apply_update_{run_id}.cmd"
     log_dir = install_dir / "data" / "logs"
     log_path = log_dir / "updater.log"
+    for candidate, label in ((log_dir, "日志目录"), (log_path, "日志文件路径")):
+        _validate_updater_path(candidate, label)
     preserved_xd = " ".join(f'"{d}"' for d in PRESERVED_DATA_DIRS)
     mode_lbl = "patch" if patch_mode else "full"
 
@@ -886,9 +999,12 @@ def stage_and_build_updater_script(
 
     # Native UTF-8 (no-BOM) .cmd batch script: avoids PowerShell -ExecutionPolicy Bypass AV false positives
     # on Chinese Windows PCs (360/Huorong/Defender) while handling Chinese paths cleanly via chcp 65001.
+    # All paths are passed only via quoted batch environment variables set under DisableDelayedExpansion;
+    # no path is ever interpolated into unquoted echo content or a nested cmd /c self-delete command.
     script_body = (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
+        "setlocal DisableDelayedExpansion\r\n"
         "setlocal EnableExtensions\r\n"
         f'set "SRC={_cmd_escape(str(payload_dir))}"\r\n'
         f'set "DST={_cmd_escape(str(install_dir))}"\r\n'
@@ -900,7 +1016,7 @@ def stage_and_build_updater_script(
         f'set "WAITPID={wait_pid}"\r\n'
         'set "EXIT_CODE=0"\r\n'
         'if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1\r\n'
-        f'echo %DATE% %TIME% Updater started mode={mode_lbl} wait_pid=%WAITPID% dst=%DST% >> "%LOGFILE%"\r\n'
+        f'echo %DATE% %TIME% Updater started mode={mode_lbl} wait_pid=%WAITPID% >> "%LOGFILE%"\r\n'
         "\r\n"
         ":wait_loop\r\n"
         "set /a WAIT_COUNT=0\r\n"
@@ -952,13 +1068,11 @@ def stage_and_build_updater_script(
         ":cleanup\r\n"
         'if exist "%STAGE%" rmdir /s /q "%STAGE%" >nul 2>&1\r\n'
         'if exist "%ZIPFILE%" del /f /q "%ZIPFILE%" >nul 2>&1\r\n'
-        'set "SELF=%~f0"\r\n'
-        'endlocal & set "EC=%EXIT_CODE%" & set "SELF_DEL=%SELF%"\r\n'
-        'if exist "%SELF_DEL%" start "" /b cmd /c "ping -n 2 127.0.0.1 >nul & del /f /q ""%SELF_DEL%"" >nul 2>&1"\r\n'
-        "exit /b %EC%\r\n"
+        "endlocal & exit /b %EXIT_CODE%\r\n"
     )
-    # UTF-8 WITHOUT BOM so cmd.exe parses @echo off + chcp 65001 cleanly with Chinese paths!
-    script_path.write_text(script_body, encoding="utf-8")
+    # UTF-8 WITHOUT BOM and newline="" so the explicit \r\n sequences are never doubled.
+    with script_path.open("w", encoding="utf-8", newline="") as stream:
+        stream.write(script_body)
     return {
         "script_path": script_path,
         "payload_dir": payload_dir,
@@ -970,13 +1084,15 @@ def stage_and_build_updater_script(
 def launch_updater_script(script_path: Path) -> subprocess.Popen:
     """Spawn the generated Windows update script detached from the current process.
 
-    Uses native cmd.exe for .cmd batch updaters (avoids PowerShell ExecutionPolicy Bypass
-    antivirus false positives on Chinese Windows PCs) and falls back to powershell.exe for .ps1.
+    Uses native cmd.exe for fixed-name .cmd batch updaters under the controlled script
+    directory (relative name + cwd, never a path-bearing command line) and falls back
+    to trusted powershell.exe for legacy .ps1 scripts.
     """
     flags = 0
     for attr in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
         flags |= getattr(subprocess, attr, 0)
-    sp = Path(script_path)
+    sp = Path(script_path).resolve()
+    cwd = None
     if sp.suffix.lower() == ".ps1":
         cmd = [
             "powershell.exe",
@@ -990,9 +1106,15 @@ def launch_updater_script(script_path: Path) -> subprocess.Popen:
             str(sp),
         ]
     else:
-        cmd = ["cmd.exe", "/d", "/c", str(sp)]
+        if not _SAFE_CMD_SCRIPT_NAME_RE.fullmatch(sp.name):
+            raise UpdateError("更新脚本文件名不合法，已中止启动")
+        if not sp.is_file():
+            raise UpdateError("更新脚本不存在，已中止启动")
+        cwd = str(sp.parent)
+        cmd = [_trusted_system_cmd(), "/d", "/c", sp.name]
     return subprocess.Popen(
         cmd,
+        cwd=cwd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

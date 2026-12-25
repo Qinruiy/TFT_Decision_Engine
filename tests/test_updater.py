@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -47,11 +48,15 @@ def _make_portable_zip(zip_path: Path, *, prefix: str = "TDE/", exe_bytes: bytes
 
 
 class _FakeResponse:
-    def __init__(self, data: bytes = b"", *, status: int = 200, content_type: str = "application/zip", delay: float = 0.0):
+    def __init__(self, data: bytes = b"", *, status: int = 200, content_type: str = "application/zip",
+                 delay: float = 0.0, headers: dict | None = None):
         self._stream = io.BytesIO(data)
         self.status = status
         self.headers = {"Content-Type": content_type, "Content-Length": str(len(data))}
+        if headers:
+            self.headers.update(headers)
         self.delay = delay
+        self.read_calls = 0
 
     def __enter__(self):
         return self
@@ -60,6 +65,7 @@ class _FakeResponse:
         return False
 
     def read(self, n: int = -1) -> bytes:
+        self.read_calls += 1
         if self.delay:
             time.sleep(self.delay)
         return self._stream.read(n)
@@ -543,6 +549,167 @@ class UpdaterTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_download_range_resume_rejects_mismatched_content_range(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_zip = root / "full.zip"
+            good_sha = _make_portable_zip(good_zip, exe_bytes=b"RANGE_OK_" * 3000)
+            good_bytes = good_zip.read_bytes()
+            split_at = len(good_bytes) // 2
+            for bad_header in (
+                None,
+                "",
+                "bytes nope",
+                f"items {split_at}-{len(good_bytes)-1}/{len(good_bytes)}",
+                f"bytes {split_at + 7}-{len(good_bytes)-1}/{len(good_bytes)}",
+                f"bytes 0-{split_at}/{split_at}",
+            ):
+                with self.subTest(content_range=bad_header):
+                    calls = []
+                    responses = []
+
+                    def fake_open(req, timeout=None):
+                        headers_lc = {k.lower(): v for k, v in req.header_items()}
+                        calls.append(headers_lc)
+                        if "range" in headers_lc:
+                            resp_headers = {} if bad_header is None else {
+                                "Content-Range": bad_header,
+                            }
+                            resp = _FakeResponse(
+                                good_bytes[split_at + 5:], status=206, headers=resp_headers,
+                            )
+                            responses.append(resp)
+                            return resp
+                        return _FakeResponse(
+                            good_bytes[:split_at], status=200,
+                            headers={"Content-Length": str(len(good_bytes))},
+                        )
+
+                    dest = root / "out.zip"
+                    info = {
+                        "sha256": good_sha,
+                        "size": len(good_bytes),
+                        "download_urls": [
+                            "https://cdn.jsdelivr.net/gh/test/first.zip",
+                            "https://cdn.jsdelivr.net/gh/test/second.zip",
+                        ],
+                    }
+                    with _patch_open("updater", fake_open):
+                        with self.assertRaises(UpdateIntegrityError):
+                            download_release_zip(info, dest, min_bytes=64, race=False)
+                    # Resume was attempted against the first trusted source only; the
+                    # mismatched 206 was rejected before reading/appending any bytes and
+                    # the integrity failure aborted without switching mirrors.
+                    self.assertEqual(len(calls), 2)
+                    self.assertNotIn("range", calls[0])
+                    self.assertEqual(calls[1].get("range"), f"bytes={split_at}-")
+                    self.assertTrue(responses and all(resp.read_calls == 0 for resp in responses))
+                    self.assertFalse(dest.exists())
+                    self.assertFalse(dest.with_name(dest.name + ".part").exists())
+
+    def test_updater_script_rejects_illegal_paths_and_passes_paths_only_via_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "pkg.zip"
+            pkg_sha = _make_portable_zip(pkg)
+            install = root / "install"
+            install.mkdir()
+            for bad in ("bad\nname", "bad\rname", "bad\tname", 'bad"name', "bad\x01name"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(UpdateIntegrityError):
+                        stage_and_build_updater_script(
+                            pkg, root / bad, staging_root=root / "stg",
+                            expected_sha256=pkg_sha, launch_exe=False,
+                        )
+                    with self.assertRaises(UpdateIntegrityError):
+                        stage_and_build_updater_script(
+                            pkg, install, staging_root=root / bad,
+                            expected_sha256=pkg_sha, launch_exe=False,
+                        )
+                    with self.assertRaises(UpdateIntegrityError):
+                        stage_and_build_updater_script(
+                            root / bad, install, staging_root=root / "stg",
+                            expected_sha256=pkg_sha, launch_exe=False,
+                        )
+            staged = stage_and_build_updater_script(
+                pkg, install, staging_root=root / "stg",
+                expected_sha256=pkg_sha, launch_exe=False, pid=999999,
+            )
+            script = staged["script_path"]
+            self.assertEqual(script.name, "apply_update.cmd")
+            raw = script.read_bytes()
+            self.assertNotIn(b"\r\r\n", raw)
+            text = raw.decode("utf-8")
+            self.assertIn("setlocal DisableDelayedExpansion", text)
+            self.assertIn('set "SRC=', text)
+            self.assertIn('set "DST=', text)
+            self.assertNotIn("SELF_DEL", text)
+            self.assertNotIn("cmd /c", text.lower())
+            self.assertNotIn("dst=", text)
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("echo"):
+                    echo_body = stripped.split(">>", 1)[0]
+                    for var in ("%SRC%", "%DST%", "%STAGE%", "%ZIPFILE%", "%LOGDIR%", "%LOGFILE%"):
+                        self.assertNotIn(var, echo_body, line)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows cmd updater")
+    def test_cmd_updater_executes_special_char_paths_without_injection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            install = root / "TDE 安装 & mkdir TDEINJECTMARKER ^ (x) !PATH! %TEMP% % 目录"
+            (install / "_internal").mkdir(parents=True)
+            (install / "data" / "config").mkdir(parents=True)
+            (install / "data" / "logs").mkdir(parents=True)
+            (install / "TDE.exe").write_bytes(b"OLD_EXE_SPECIAL")
+            (install / "_internal" / "stale_old.dll").write_bytes(b"STALE")
+            (install / "data" / "current.json").write_text('{"patch": "19.2"}', encoding="utf-8")
+            (install / "data" / "config" / "custom_comps.json").write_text(
+                '{"comps": [{"id": "custom:mine"}]}', encoding="utf-8"
+            )
+            (install / "data" / "logs" / "last.log").write_text("keep-me", encoding="utf-8")
+
+            staging_root = root / "stage & tmp ^ (y) !PATH! %X% 临时"
+            pkg = root / "pkg & update ^ (z) ! % 包.zip"
+            pkg_sha = _make_portable_zip(pkg, exe_bytes=b"NEW_EXE_SPECIAL")
+
+            staged = stage_and_build_updater_script(
+                pkg, install, pid=999999, staging_root=staging_root,
+                launch_exe=False, expected_sha256=pkg_sha,
+            )
+            script = staged["script_path"]
+            self.assertEqual(script.name, "apply_update.cmd")
+            raw = script.read_bytes()
+            self.assertNotIn(b"\r\r\n", raw)
+            self.assertIn(b"DisableDelayedExpansion", raw)
+
+            proc = launch_updater_script(script)
+            rc = proc.wait(timeout=30)
+            self.assertEqual(rc, 0)
+            self.assertEqual((install / "TDE.exe").read_bytes(), b"NEW_EXE_SPECIAL")
+            self.assertTrue((install / "_internal" / "new_runtime.dll").is_file())
+            self.assertFalse((install / "_internal" / "stale_old.dll").exists())
+            self.assertTrue((install / "data" / "logs" / "updater.log").is_file())
+            self.assertIn("Replaced TDE.exe OK", (install / "data" / "logs" / "updater.log").read_text(encoding="utf-8"))
+            self.assertIn("19.3", (install / "data" / "current.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                json.loads((install / "data" / "config" / "custom_comps.json").read_text(encoding="utf-8"))["comps"][0]["id"],
+                "custom:mine",
+            )
+            self.assertEqual((install / "data" / "logs" / "last.log").read_text(encoding="utf-8"), "keep-me")
+            self.assertTrue((install / "README.md").is_file())
+            # No command injection marker may be created anywhere in the test tree/cwd.
+            for candidate in (
+                root / "TDEINJECTMARKER",
+                Path.cwd() / "TDEINJECTMARKER",
+                script.parent / "TDEINJECTMARKER",
+                staging_root / "TDEINJECTMARKER",
+            ):
+                self.assertFalse(candidate.exists(), candidate)
+            # The staging payload directory is cleaned up by the script after success.
+            self.assertFalse(staged["staging_dir"].exists())
+            self.assertFalse(pkg.exists())
 
     def test_updater_script_applies_update_and_preserves_user_config(self):
         with tempfile.TemporaryDirectory() as td:
