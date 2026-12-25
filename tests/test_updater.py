@@ -711,6 +711,157 @@ class UpdaterTests(unittest.TestCase):
             self.assertFalse(staged["staging_dir"].exists())
             self.assertFalse(pkg.exists())
 
+    def test_download_range_resume_html_206_bad_content_range_is_integrity_abort(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_zip = root / "full.zip"
+            good_sha = _make_portable_zip(good_zip, exe_bytes=b"HTML_206_" * 2000)
+            good_bytes = good_zip.read_bytes()
+            split_at = len(good_bytes) // 2
+            calls = []
+            html_resp = _FakeResponse(
+                b"<html>proxy error page</html>",
+                status=206,
+                content_type="text/html",
+                headers={
+                    "Content-Range": f"bytes {split_at + 3}-{len(good_bytes)-1}/{len(good_bytes)}",
+                    "Content-Length": "26",
+                },
+            )
+
+            def fake_open(req, timeout=None):
+                headers_lc = {k.lower(): v for k, v in req.header_items()}
+                calls.append(headers_lc)
+                if "range" in headers_lc:
+                    return html_resp
+                return _FakeResponse(
+                    good_bytes[:split_at], status=200,
+                    headers={"Content-Length": str(len(good_bytes))},
+                )
+
+            info = {
+                "sha256": good_sha,
+                "size": len(good_bytes),
+                "download_urls": [
+                    "https://cdn.jsdelivr.net/gh/test/first.zip",
+                    "https://cdn.jsdelivr.net/gh/test/second.zip",
+                ],
+            }
+            dest = root / "out.zip"
+            with _patch_open("updater", fake_open):
+                with self.assertRaises(UpdateIntegrityError):
+                    download_release_zip(info, dest, min_bytes=64, race=False)
+            # 206 + text/html + mismatched Content-Range start must abort as an integrity
+            # failure: no mirror switch, no body read, and no partial output left behind.
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1].get("range"), f"bytes={split_at}-")
+            self.assertEqual(html_resp.read_calls, 0)
+            self.assertFalse(dest.exists())
+            self.assertFalse(dest.with_name(dest.name + ".part").exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows cmd updater")
+    def test_stage_and_build_keeps_unrelated_and_previous_staged_scripts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staging_root = root / "staging_root"
+            staging_root.mkdir()
+            # Unrelated lookalike directories/files must never be removed by a new staging run.
+            unrelated_dir = staging_root / "script_unrelated"
+            unrelated_dir.mkdir()
+            unrelated_keep = unrelated_dir / "keep.txt"
+            unrelated_keep.write_text("do-not-delete", encoding="utf-8")
+            lookalike_dir = staging_root / "script_0123456789"
+            lookalike_dir.mkdir()
+            lookalike_keep = lookalike_dir / "keep.txt"
+            lookalike_keep.write_text("do-not-delete-either", encoding="utf-8")
+            unrelated_cmd = staging_root / "apply_update_unrelated.cmd"
+            unrelated_cmd.write_bytes(b"@echo off\r\nrem unrelated\r\n")
+            lookalike_cmd = staging_root / "apply_update_0123456789.cmd"
+            lookalike_cmd.write_bytes(b"@echo off\r\nrem lookalike\r\n")
+
+            install_a = root / "install_a"
+            install_b = root / "install_b"
+            for install in (install_a, install_b):
+                (install / "_internal").mkdir(parents=True)
+                (install / "TDE.exe").write_bytes(b"OLD_EXE")
+                (install / "_internal" / "stale.dll").write_bytes(b"STALE")
+            pkg_a = root / "pkg_a.zip"
+            sha_a = _make_portable_zip(pkg_a, exe_bytes=b"NEW_EXE_A")
+            pkg_b = root / "pkg_b.zip"
+            sha_b = _make_portable_zip(pkg_b, exe_bytes=b"NEW_EXE_B")
+
+            first = stage_and_build_updater_script(
+                pkg_a, install_a, pid=999999, staging_root=staging_root,
+                launch_exe=False, expected_sha256=sha_a,
+            )
+            first_script = first["script_path"]
+            first_bytes = first_script.read_bytes()
+            first_payload = first["payload_dir"]
+            second = stage_and_build_updater_script(
+                pkg_b, install_b, pid=999999, staging_root=staging_root,
+                launch_exe=False, expected_sha256=sha_b,
+            )
+            # Second staging must not mass-delete unrelated or still-pending first-run artifacts.
+            self.assertTrue(first_script.is_file())
+            self.assertEqual(first_script.read_bytes(), first_bytes)
+            self.assertTrue(first_payload.is_dir())
+            self.assertTrue((first_payload / "TDE.exe").is_file())
+            self.assertTrue(second["script_path"].is_file())
+            self.assertNotEqual(first["script_path"], second["script_path"])
+            self.assertEqual(unrelated_keep.read_text(encoding="utf-8"), "do-not-delete")
+            self.assertEqual(lookalike_keep.read_text(encoding="utf-8"), "do-not-delete-either")
+            self.assertTrue(unrelated_cmd.is_file())
+            self.assertEqual(lookalike_cmd.read_bytes(), b"@echo off\r\nrem lookalike\r\n")
+
+            # The first staged script is still complete and runnable after the second staging.
+            rc = launch_updater_script(first_script).wait(timeout=30)
+            self.assertEqual(rc, 0)
+            self.assertEqual((install_a / "TDE.exe").read_bytes(), b"NEW_EXE_A")
+            self.assertTrue((install_a / "_internal" / "new_runtime.dll").is_file())
+            self.assertFalse((install_a / "_internal" / "stale.dll").exists())
+            self.assertFalse(pkg_a.exists())
+            self.assertFalse(first["staging_dir"].exists())
+            # Unrelated items remain intact even after running the first staged script.
+            self.assertEqual(unrelated_keep.read_text(encoding="utf-8"), "do-not-delete")
+            self.assertTrue(unrelated_cmd.is_file())
+            self.assertTrue(second["script_path"].is_file())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows cmd updater")
+    def test_stage_and_build_resolves_absolute_zip_path_for_script(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            install = root / "install"
+            (install / "_internal").mkdir(parents=True)
+            (install / "TDE.exe").write_bytes(b"OLD_EXE")
+            pkg_dir = root / "pkg"
+            pkg_dir.mkdir()
+            pkg = pkg_dir / "relative.zip"
+            sha = _make_portable_zip(pkg, exe_bytes=b"NEW_EXE_ABS")
+            other_cwd = root / "other_cwd"
+            other_cwd.mkdir()
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(pkg_dir)
+                staged = stage_and_build_updater_script(
+                    Path("relative.zip"), install, pid=999999,
+                    staging_root=root / "stage", launch_exe=False, expected_sha256=sha,
+                )
+            finally:
+                os.chdir(old_cwd)
+            raw = staged["script_path"].read_text(encoding="utf-8")
+            self.assertIn(str(pkg.resolve()), raw)
+            self.assertNotIn('set "ZIPFILE=relative.zip"', raw)
+            # Launch from a different working directory: absolute ZIPFILE path still cleans up.
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(other_cwd)
+                rc = launch_updater_script(staged["script_path"]).wait(timeout=30)
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc, 0)
+            self.assertEqual((install / "TDE.exe").read_bytes(), b"NEW_EXE_ABS")
+            self.assertFalse(pkg.exists())
+
     def test_updater_script_applies_update_and_preserves_user_config(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

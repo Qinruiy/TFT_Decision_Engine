@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -715,11 +714,11 @@ def download_release_zip(
                 try:
                     with _open_url(req, timeout=timeout) as resp:
                         status = int(getattr(resp, "status", 200) or 200)
-                        ctype = str(resp.headers.get("Content-Type") or "").lower()
-                        if "text/html" in ctype:
-                            raise UpdateNetworkError("节点返回了网页而非压缩包")
-                        hdr_len = _header_value(resp.headers, "Content-Length")
+                        cr_start = cr_end = cr_total = None
                         if status == 206:
+                            # Validate Content-Range (including its start offset) BEFORE any
+                            # Content-Type classification so a malformed/mismatched partial
+                            # response is always an integrity abort, never a mirror switch.
                             content_range = _parse_content_range(
                                 _header_value(resp.headers, "Content-Range")
                             )
@@ -727,11 +726,16 @@ def download_release_zip(
                                 raise UpdateIntegrityError(
                                     "断点续传 206 响应缺少有效的 Content-Range，已中止更新"
                                 )
-                            cr_start, _cr_end, cr_total = content_range
+                            cr_start, cr_end, cr_total = content_range
                             if cr_start != downloaded:
                                 raise UpdateIntegrityError(
                                     f"断点续传起始偏移不匹配（本地 {downloaded}，服务器返回 {cr_start}），已中止更新"
                                 )
+                        ctype = str(_header_value(resp.headers, "Content-Type") or "").lower()
+                        if "text/html" in ctype:
+                            raise UpdateNetworkError("节点返回了网页而非压缩包")
+                        hdr_len = _header_value(resp.headers, "Content-Length")
+                        if status == 206:
                             mode = "ab" if downloaded > 0 else "wb"
                             if downloaded == 0:
                                 hasher = hashlib.sha256()
@@ -876,27 +880,8 @@ def _validate_updater_path(value, label: str = "路径") -> str:
     return text
 
 
-_SCRIPT_DIR_RE = re.compile(r"^script_[0-9a-f]{10}$")
-_LEGACY_SCRIPT_RE = re.compile(r"^apply_update_[0-9a-f]{10}\.cmd$")
 _SAFE_CMD_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.cmd$")
 _FIXED_SCRIPT_NAME = "apply_update.cmd"
-
-
-def _cleanup_stale_updater_artifacts(base_tmp: Path) -> None:
-    """Best-effort Python-side cleanup of old updater scripts under the controlled temp root."""
-    try:
-        if not base_tmp.is_dir():
-            return
-        for child in base_tmp.iterdir():
-            if child.is_dir() and _SCRIPT_DIR_RE.fullmatch(child.name):
-                shutil.rmtree(child, ignore_errors=True)
-            elif child.is_file() and _LEGACY_SCRIPT_RE.fullmatch(child.name):
-                try:
-                    child.unlink()
-                except OSError:
-                    pass
-    except OSError:
-        pass
 
 
 def _trusted_system_cmd() -> str:
@@ -926,8 +911,10 @@ def stage_and_build_updater_script(
         raise UpdateIntegrityError("缺少或格式无效的 SHA-256 摘要，已中止安装")
     install_dir = Path(install_raw).resolve()
     _validate_updater_path(install_dir, "安装目录")
-    zip_path = Path(zip_raw)
-    _validate_updater_path(zip_path.resolve(), "更新包路径")
+    # Persist a resolved absolute archive path so the generated updater keeps working
+    # even if the caller later changes the working directory.
+    zip_path = Path(zip_raw).resolve()
+    _validate_updater_path(zip_path, "更新包路径")
     if not install_dir.is_dir():
         raise UpdateError(f"目标安装目录不存在：{install_dir}")
     if compute_file_sha256(zip_path) != expected_sha:
@@ -939,7 +926,6 @@ def stage_and_build_updater_script(
     base_tmp = base_tmp.resolve()
     _validate_updater_path(base_tmp, "临时更新目录")
     base_tmp.mkdir(parents=True, exist_ok=True)
-    _cleanup_stale_updater_artifacts(base_tmp)
     run_id = uuid.uuid4().hex[:10]
     staging_dir = base_tmp / f"staging_{run_id}"
     script_dir = base_tmp / f"script_{run_id}"
