@@ -383,16 +383,43 @@ def _resolve_augment_ocr_detailed(text, score, catalog):
     return None, 0
 
 
+def _infer_augment_category(catalog, aid, aug_entities=None):
+    """Return official augment tier category (1=Silver, 2=Gold, 3=Prismatic), with Roman-numeral sibling fallback."""
+    from .lookup import augment_rating
+    if not aid:
+        return None
+    r = augment_rating(catalog, aid)
+    cat_val = r.get("category") if isinstance(r, dict) else None
+    if cat_val in (1, 2, 3):
+        return int(cat_val)
+    name = str(catalog.name(aid) or "").strip()
+    aid_s = str(aid)
+    if re.search(r"(?:III|Ⅲ)\s*$", name) or aid_s.endswith("III"):
+        return 3
+    if re.search(r"(?:II|Ⅱ)\s*$", name) or aid_s.endswith("II"):
+        return 2
+    if re.search(r"(?:I|Ⅰ)\s*$", name) or (aid_s.endswith("I") and not aid_s.endswith(("II", "III"))):
+        return 1
+    entities = aug_entities if aug_entities is not None else (catalog.entities.get("augments") or {})
+    base = re.sub(r"\s*(?:III|II|I|Ⅲ|Ⅱ|Ⅰ)\s*$", "", name).strip()
+    if base:
+        for cand_id, entry in entities.items():
+            if cand_id == aid:
+                continue
+            cname = str(entry.get("name") or "").strip()
+            cbase = re.sub(r"\s*(?:III|II|I|Ⅲ|Ⅱ|Ⅰ)\s*$", "", cname).strip()
+            if cbase == base and (re.search(r"(?:II|III|Ⅱ|Ⅲ)\s*$", cname) or str(cand_id).endswith(("II", "III"))):
+                return 1
+    return None
+
+
 def _reconcile_augment_round_tiers(raw_choices, catalog):
     """Ensure multi-tier augment siblings (I/II/III) match the unanimous Silver/Gold/Prismatic tier of the other cards."""
-    from .lookup import augment_rating
     ids = [raw_choices.get(i, {}).get("id") for i in (1, 2, 3)]
+    aug_entities = catalog.entities.get("augments") or {}
     cats = {}
     for slot, aid in enumerate(ids, 1):
-        if not aid:
-            continue
-        r = augment_rating(catalog, aid)
-        cat_val = r.get("category") if isinstance(r, dict) else None
+        cat_val = _infer_augment_category(catalog, aid, aug_entities)
         if cat_val in (1, 2, 3):
             cats[slot] = int(cat_val)
     if len(cats) < 2:
@@ -401,20 +428,18 @@ def _reconcile_augment_round_tiers(raw_choices, catalog):
     majority_cat, majority_cnt = counts.most_common(1)[0]
     if majority_cnt < 2:
         return
-    aug_entities = catalog.entities.get("augments") or {}
     for slot, aid in enumerate(ids, 1):
         if not aid or cats.get(slot) == majority_cat:
             continue
         base_name = re.sub(r"\s*(?:III|II|I|Ⅲ|Ⅱ|Ⅰ)\s*$", "", str(catalog.name(aid) or "")).strip()
         if not base_name:
             continue
-        # Look for a sibling with the exact same base name whose official tier category matches the round
+        # Look for a sibling with the exact same base name whose official/inferred tier category matches the round
         for cand_id, entry in aug_entities.items():
             cand_base = re.sub(r"\s*(?:III|II|I|Ⅲ|Ⅱ|Ⅰ)\s*$", "", str(entry.get("name") or "")).strip()
             if cand_base != base_name or cand_id == aid:
                 continue
-            cr = augment_rating(catalog, cand_id)
-            if isinstance(cr, dict) and cr.get("category") == majority_cat:
+            if _infer_augment_category(catalog, cand_id, aug_entities) == majority_cat:
                 raw_choices[slot]["id"] = cand_id
                 raw_choices[slot]["name"] = catalog.name(cand_id)
                 break

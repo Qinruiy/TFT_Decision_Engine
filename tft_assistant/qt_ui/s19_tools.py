@@ -151,9 +151,17 @@ class QtS19ToolsDialog(QDialog):
         self.on_copy_code = on_copy_code
         self.get_target_comp = get_target_comp
         self.on_lock_comp = on_lock_comp
+        self._artifact_mode: str = "artifacts"
         self._artifact_role_filter: str = "all"
         self._selected_artifact_id: str | None = None
+        self._selected_radiant_id: str | None = None
+        self._selected_craftable_id: str | None = None
         self._artifact_stats_cache: dict | None = None
+        self._radiant_stats_cache: dict | None = None
+        self._craftable_stats_cache: dict | None = None
+        self._emblem_stats_cache: dict | None = None
+        self._emblem_filter: str = "all"
+        self._selected_emblem_id: str | None = None
 
         # Smeech calculator state
         self.smeech_board: list[str] = []
@@ -179,7 +187,7 @@ class QtS19ToolsDialog(QDialog):
         self._unlock_cost_filter: int | None = None
 
         self.setObjectName("S19ToolsDialog")
-        self.setWindowTitle("S19 赛季机制工具箱 · 史密奇解锁 / 琴女合奏 / 全解锁表 / 奥恩神器")
+        self.setWindowTitle("S19 赛季机制与数据工具箱 · 史密奇 / 琴女 / 解锁表 / 神器装备榜 / 纹章转阵")
         self.setWindowIcon(app_icon())
         self.resize(1100, 750)
         self.setMinimumSize(960, 640)
@@ -214,12 +222,13 @@ class QtS19ToolsDialog(QDialog):
 
         self.tab_switch = SegmentedSwitch(
             {
-                "smeech": "史密奇 9 羁绊计算",
-                "collab": "琴女合奏适配速查",
-                "unlocks": "全 32 解锁条件表",
-                "artifacts": "奥恩神器速查",
+                "smeech": "史密奇 9 羁绊",
+                "collab": "琴女合奏",
+                "unlocks": "32 解锁表",
+                "artifacts": "神器/装备榜",
+                "emblems": "纹章转阵",
             },
-            initial=initial_tab if initial_tab in ("smeech", "collab", "unlocks", "artifacts") else "smeech",
+            initial=initial_tab if initial_tab in ("smeech", "collab", "unlocks", "artifacts", "emblems") else "smeech",
         )
         self.tab_switch.changed.connect(self._switch_tab)
         hl.addWidget(self.tab_switch)
@@ -237,10 +246,12 @@ class QtS19ToolsDialog(QDialog):
         self.collab_page = self._build_collab_page()
         self.unlocks_page = self._build_unlocks_page()
         self.artifacts_page = self._build_artifacts_page()
+        self.emblems_page = self._build_emblems_page()
         self.stack.addWidget(self.smeech_page)
         self.stack.addWidget(self.collab_page)
         self.stack.addWidget(self.unlocks_page)
         self.stack.addWidget(self.artifacts_page)
+        self.stack.addWidget(self.emblems_page)
         root.addWidget(self.stack, 1)
 
         apply_dark_titlebar(self)
@@ -250,13 +261,16 @@ class QtS19ToolsDialog(QDialog):
         self._refresh_collab_view()
         self._refresh_unlocks_view()
         self._refresh_artifacts_view()
+        self._refresh_emblems_view()
         self._switch_tab(self.tab_switch.value())
 
     def _switch_tab(self, key: str):
-        mapping = {"smeech": 0, "collab": 1, "unlocks": 2, "artifacts": 3}
+        mapping = {"smeech": 0, "collab": 1, "unlocks": 2, "artifacts": 3, "emblems": 4}
         self.stack.setCurrentIndex(mapping.get(key, 0))
         if key == "artifacts":
             self._refresh_artifacts_view()
+        elif key == "emblems":
+            self._refresh_emblems_view()
 
     def _copy_code(self, code: str, label: str, btn: QPushButton | None = None):
         if not code:
@@ -1231,27 +1245,48 @@ class QtS19ToolsDialog(QDialog):
         self.art_locked_card.hide()
         root.addWidget(self.art_locked_card)
 
-        # Search + Role filter bar
-        bar = QHBoxLayout()
-        bar.setSpacing(8)
-        self.art_search = QLineEdit()
-        self.art_search.setPlaceholderText("搜索神器名称 / 效果 / 适配英雄（如：枯萎、莫德凯撒、攻速）…")
-        self.art_search.textChanged.connect(lambda _: self._refresh_artifacts_list())
-        bar.addWidget(self.art_search, 1)
+        # Category sub-switch (32 Artifacts / 36 Radiants / 36 Craftables) + Search + Role filter
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
+        self.art_mode_switch = SegmentedSwitch(
+            {
+                "artifacts": "奥恩神器 (32)",
+                "radiants": "光明装双源榜 (36)",
+                "craftables": "成装专家榜 (36)",
+            },
+            initial="artifacts",
+        )
+        self.art_mode_switch.changed.connect(self._set_artifact_mode)
+        top_bar.addWidget(self.art_mode_switch)
 
+        self.art_search = QLineEdit()
+        self.art_search.setPlaceholderText("搜索装备名称 / 效果 / 适配英雄（如：枯萎、鱼骨头、水银、光明血手）…")
+        self.art_search.textChanged.connect(lambda _: self._refresh_artifacts_list())
+        top_bar.addWidget(self.art_search, 1)
+        root.addLayout(top_bar)
+
+        self.art_role_bar_widget = QWidget()
+        rbar = QHBoxLayout(self.art_role_bar_widget)
+        rbar.setContentsMargins(0, 0, 0, 0)
+        rbar.setSpacing(8)
         self.art_role_switch = SegmentedSwitch(
             {
-                "all": "全部 32 件",
+                "all": "全部",
+                "commit": "定阵 T0",
+                "strong": "顺手 T1",
+                "specialist": "特化 T2*",
+                "weak": "偏弱 T3",
                 "carry_ap": "法系",
                 "carry_ad": "物理/攻速",
-                "carry_melee": "近战战士",
-                "tank": "前排坦克",
+                "carry_melee": "近战",
+                "tank": "前排",
             },
             initial="all",
         )
         self.art_role_switch.changed.connect(self._set_artifact_role_filter)
-        bar.addWidget(self.art_role_switch)
-        root.addLayout(bar)
+        rbar.addWidget(self.art_role_switch)
+        rbar.addStretch(1)
+        root.addWidget(self.art_role_bar_widget)
 
         # Split pane: Left ranked list | Right detailed pairing card
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -1279,9 +1314,15 @@ class QtS19ToolsDialog(QDialog):
 
         splitter.addWidget(left_scroll)
         splitter.addWidget(right_scroll)
-        splitter.setSizes([450, 580])
+        splitter.setSizes([470, 570])
         root.addWidget(splitter, 1)
         return page
+
+    def _set_artifact_mode(self, mode_key: str):
+        self._artifact_mode = mode_key
+        if hasattr(self, "art_role_bar_widget"):
+            self.art_role_bar_widget.setVisible(mode_key == "artifacts")
+        self._refresh_artifacts_list()
 
     def _set_artifact_role_filter(self, role_key: str):
         self._artifact_role_filter = role_key
@@ -1292,6 +1333,18 @@ class QtS19ToolsDialog(QDialog):
             from ..artifacts import artifact_stats_table
             self._artifact_stats_cache = artifact_stats_table(self.catalog)
         return self._artifact_stats_cache or {}
+
+    def _get_radiant_stats(self) -> dict:
+        if self._radiant_stats_cache is None and self.catalog:
+            from ..item_intelligence import radiant_stats_table
+            self._radiant_stats_cache = radiant_stats_table(self.catalog)
+        return self._radiant_stats_cache or {}
+
+    def _get_craftable_stats(self) -> dict:
+        if self._craftable_stats_cache is None and self.catalog:
+            from ..item_intelligence import craftable_stats_table
+            self._craftable_stats_cache = craftable_stats_table(self.catalog)
+        return self._craftable_stats_cache or {}
 
     def _refresh_artifacts_view(self):
         if not self.catalog:
@@ -1315,7 +1368,7 @@ class QtS19ToolsDialog(QDialog):
         if comp_det:
             top_arts = best_artifacts_for_comp(self.catalog, comp_det, limit=5)
             if top_arts:
-                hdr = QLabel(f"★ 当前锁阵【{comp_det['name']}】最馋神器 Top {len(top_arts)}（开锻炉前必看）")
+                hdr = QLabel(f"★ 当前锁阵【{comp_det['name']}】最馋神器 Top {len(top_arts)}（已过滤版本弱势陷阱）")
                 hdr.setFont(qfont(10, True))
                 hdr.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
                 self.art_locked_layout.addWidget(hdr)
@@ -1334,7 +1387,7 @@ class QtS19ToolsDialog(QDialog):
                         chl.addWidget(ic)
                     txt = QVBoxLayout()
                     txt.setSpacing(1)
-                    nm = QLabel(f"{a['name']}  ({a['tier']} {a['avg']:.2f})")
+                    nm = QLabel(f"{a['name']} ({a.get('grade_label', a['tier'])} {a['avg']:.2f})")
                     nm.setStyleSheet(f"color: {GOLD_BRIGHT_HEX}; font-size: 11px; font-weight: 700;")
                     txt.addWidget(nm)
                     rep = f"替{a['replaces_name']}" if a.get("replaces_name") else a.get("fit_tag", "")
@@ -1353,23 +1406,46 @@ class QtS19ToolsDialog(QDialog):
 
         self._refresh_artifacts_list()
 
+    def _grade_colors(self, grade: str) -> tuple[str, str, str]:
+        if grade == "commit":
+            return GOLD_BRIGHT_HEX, "rgba(229,197,122,0.22)", "rgba(229,197,122,0.55)"
+        if grade == "strong":
+            return SUCCESS_HEX, "rgba(72,199,142,0.16)", "rgba(72,199,142,0.42)"
+        if grade == "specialist":
+            return WARN_HEX, WARN_BG, "rgba(255,184,108,0.45)"
+        if grade == "weak":
+            return DANGER_HEX, "rgba(242,116,116,0.16)", "rgba(242,116,116,0.45)"
+        return FG_SOFT_HEX, "rgba(154,163,184,0.12)", "rgba(154,163,184,0.32)"
+
     def _refresh_artifacts_list(self):
         _clear_layout(self.art_list_layout)
-        tbl = self._get_artifact_stats()
         query = (self.art_search.text() if hasattr(self, "art_search") else "").strip().casefold()
+        mode = self._artifact_mode
+
+        if mode == "radiants":
+            self._refresh_radiants_list(query)
+            return
+        if mode == "craftables":
+            self._refresh_craftables_list(query)
+            return
+
+        tbl = self._get_artifact_stats()
         role_f = self._artifact_role_filter
 
-        rows = sorted(tbl.values(), key=lambda r: (r["avg"], -r["top4"], r["name"]))
+        rows = sorted(tbl.values(), key=lambda r: (-float(r.get("power_score", 0.5)), r["avg"], r["name"]))
         visible = []
         for r in rows:
-            if role_f != "all":
+            if role_f in ("commit", "strong", "specialist", "weak"):
+                if r.get("power_grade") != role_f:
+                    continue
+            elif role_f != "all":
                 if role_f == "carry_ad" and r["role"] not in ("carry_ad", "carry_as"):
                     continue
                 elif role_f != "carry_ad" and r["role"] != role_f:
                     continue
             if query:
                 champ_names = " ".join(self.catalog.name(u) for u in r.get("champions") or ())
-                hay = f"{r['name']} {r['tag']} {r['tip']} {champ_names}".casefold()
+                hay = f"{r['name']} {r['tag']} {r['tip']} {r.get('grade_label', '')} {champ_names}".casefold()
                 if query not in hay and query not in ui_text(hay).casefold():
                     continue
             visible.append(r)
@@ -1404,11 +1480,15 @@ class QtS19ToolsDialog(QDialog):
             nl.setFont(qfont(10, True))
             nl.setStyleSheet(f"color: {GOLD_BRIGHT_HEX if is_sel else FG_HEX};")
             nr.addWidget(nl)
-            tier_c = GOLD_BRIGHT_HEX if r["tier"] == "S" else (SUCCESS_HEX if r["tier"] == "A" else FG_SOFT_HEX)
-            nr.addWidget(pill_badge(f"{r['tier']}级", color=tier_c))
+            gc, gbg, gbd = self._grade_colors(r.get("power_grade", "situational"))
+            nr.addWidget(pill_badge(r.get("grade_label", f"{r['tier']}级"), color=gc, bg=gbg, border=gbd))
+            if r.get("academy_tier"):
+                nr.addWidget(pill_badge(f"专家{r['academy_tier']}", color=FG_SOFT_HEX))
             nr.addStretch(1)
             mid.addLayout(nr)
-            tl = QLabel(r["tag"])
+            emp_nms = [u["unit_name"] for u in (r.get("empirical_units") or [])[:3]]
+            sub_txt = f"实证Top10：{'、'.join(emp_nms)} · {r['tag']}" if emp_nms else r["tag"]
+            tl = QLabel(sub_txt)
             tl.setStyleSheet(f"color: {MUTED_HEX}; font-size: 10.5px;")
             mid.addWidget(tl)
             cl.addLayout(mid, 1)
@@ -1418,7 +1498,7 @@ class QtS19ToolsDialog(QDialog):
             sc.setSpacing(1)
             al = QLabel(f"均名 {r['avg']:.2f}")
             al.setFont(qfont(10, True))
-            al.setStyleSheet(f"color: {GOLD_BRIGHT_HEX if r['avg'] <= 4.10 else FG_SOFT_HEX};")
+            al.setStyleSheet(f"color: {gc};")
             sc.addWidget(al)
             wl = QLabel(f"前四 {r['top4']*100:.1f}% · 吃鸡 {r['win']*100:.1f}%")
             wl.setStyleSheet(f"color: {MUTED_HEX}; font-size: 10px;")
@@ -1430,8 +1510,221 @@ class QtS19ToolsDialog(QDialog):
         self.art_list_layout.addStretch(1)
         self._render_artifact_detail(self._selected_artifact_id)
 
+    def _refresh_radiants_list(self, query: str):
+        tbl = self._get_radiant_stats()
+        rows = sorted(tbl.values(), key=lambda r: (-float(r["power_score"]), r["avg"], r["name"]))
+        visible = [r for r in rows if not query or query in f"{r['name']} {r['tip']} {r['tier']}".casefold()]
+        if not visible:
+            empty = QLabel("未找到匹配的光明装。")
+            empty.setStyleSheet(f"color: {MUTED_HEX}; padding: 28px 10px;")
+            self.art_list_layout.addWidget(empty)
+            self.art_list_layout.addStretch(1)
+            return
+        if self._selected_radiant_id not in {r["id"] for r in visible}:
+            self._selected_radiant_id = visible[0]["id"]
+        for r in visible:
+            is_sel = (r["id"] == self._selected_radiant_id)
+            card = GlassCard(radius=10, active=is_sel, clickable=True)
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(10, 7, 10, 7)
+            cl.setSpacing(8)
+            pix = self.icon_cache.get(r["id"], 30, item=True, radius=6)
+            if pix:
+                ic = QLabel()
+                ic.setPixmap(pix)
+                ic.setFixedSize(30, 30)
+                cl.addWidget(ic)
+            mid = QVBoxLayout()
+            mid.setSpacing(2)
+            nr = QHBoxLayout()
+            nr.setSpacing(5)
+            nl = QLabel(r["name"])
+            nl.setFont(qfont(10, True))
+            nl.setStyleSheet(f"color: {GOLD_BRIGHT_HEX if is_sel else FG_HEX};")
+            nr.addWidget(nl)
+            tc = GOLD_BRIGHT_HEX if r["tier"] == "S" else (SUCCESS_HEX if r["tier"] == "A" else (DANGER_HEX if r["tier"] == "C" else FG_SOFT_HEX))
+            nr.addWidget(pill_badge(f"综合{r['tier']}", color=tc))
+            if r.get("academy_tier"):
+                nr.addWidget(pill_badge(f"专家{r['academy_tier']}", color=FG_SOFT_HEX))
+            nr.addStretch(1)
+            mid.addLayout(nr)
+            tl = QLabel(f"前四 {r['top4']*100:.1f}% · 吃鸡 {r['win']*100:.1f}% · 样本 {r['count']:,}")
+            tl.setStyleSheet(f"color: {MUTED_HEX}; font-size: 10px;")
+            mid.addWidget(tl)
+            cl.addLayout(mid, 1)
+            al = QLabel(f"均名 {r['avg']:.2f}")
+            al.setFont(qfont(10, True))
+            al.setStyleSheet(f"color: {tc};")
+            cl.addWidget(al)
+            card.clicked.connect(lambda rid=r["id"]: self._select_radiant(rid))
+            self.art_list_layout.addWidget(card)
+        self.art_list_layout.addStretch(1)
+        self._render_radiant_detail(self._selected_radiant_id)
+
+    def _select_radiant(self, rid: str):
+        self._selected_radiant_id = rid
+        self._refresh_artifacts_list()
+
+    def _render_radiant_detail(self, rid: str | None):
+        _clear_layout(self.art_detail_layout)
+        r = self._get_radiant_stats().get(rid) if rid else None
+        if not r:
+            return
+        hcard = GlassCard(radius=12, active=True, clickable=False)
+        hl = QHBoxLayout(hcard)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(12)
+        pix = self.icon_cache.get(r["id"], 48, item=True, radius=8)
+        if pix:
+            ic = QLabel()
+            ic.setPixmap(pix)
+            ic.setFixedSize(48, 48)
+            hl.addWidget(ic)
+        hcol = QVBoxLayout()
+        hcol.setSpacing(4)
+        nm = QLabel(r["name"])
+        nm.setFont(qfont(13, True))
+        nm.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+        hcol.addWidget(nm)
+        ac_s = f"专家 {r['academy_tier']} 级" if r.get("academy_tier") else "无专家评级"
+        st = QLabel(f"双源综合 {r['tier']} 级（得分 {r['power_score']*100:.0f}/100） · MetaTFT 均名 {r['avg']:.2f} · {ac_s}")
+        st.setStyleSheet(f"color: {FG_SOFT_HEX}; font-size: 11.5px;")
+        hcol.addWidget(st)
+        st2 = QLabel(f"前四率 {r['top4']*100:.1f}% · 吃鸡率 {r['win']*100:.1f}% · 全服样本 {r['count']:,}")
+        st2.setStyleSheet(f"color: {MUTED_HEX}; font-size: 11px;")
+        hcol.addWidget(st2)
+        hl.addLayout(hcol, 1)
+        self.art_detail_layout.addWidget(hcard)
+
+        tcard = GlassCard(radius=11, clickable=False, tone="gold" if r["tier"] == "S" else None)
+        tl = QVBoxLayout(tcard)
+        tl.setContentsMargins(12, 10, 12, 10)
+        tl.setSpacing(6)
+        th = QLabel("★ 双源实测结论（已淘汰手写表，全员同阶段无幸存者偏差）")
+        th.setFont(qfont(10, True))
+        th.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+        tl.addWidget(th)
+        tip_l = QLabel(r["tip"])
+        tip_l.setWordWrap(True)
+        tip_l.setStyleSheet(f"color: {FG_HEX}; font-size: 12px; font-weight: 600;")
+        tl.addWidget(tip_l)
+        if r.get("description"):
+            dl = QLabel("属性效果：" + r["description"])
+            dl.setWordWrap(True)
+            dl.setStyleSheet(f"color: {MUTED_HEX}; font-size: 11px;")
+            tl.addWidget(dl)
+        self.art_detail_layout.addWidget(tcard)
+        self.art_detail_layout.addStretch(1)
+
+    def _refresh_craftables_list(self, query: str):
+        tbl = self._get_craftable_stats()
+        tier_ord = {"S": 0, "A": 1, "B": 2, "C": 3, "D": 4}
+        rows = sorted(tbl.values(), key=lambda r: (tier_ord.get(r["tier"], 9), -r["usage"], r["name"]))
+        visible = [r for r in rows if not query or query in f"{r['name']} {' '.join(r['recipe_names'])} {r['tier']}".casefold()]
+        if not visible:
+            empty = QLabel("未找到匹配的常规成装。")
+            empty.setStyleSheet(f"color: {MUTED_HEX}; padding: 28px 10px;")
+            self.art_list_layout.addWidget(empty)
+            self.art_list_layout.addStretch(1)
+            return
+        if self._selected_craftable_id not in {r["id"] for r in visible}:
+            self._selected_craftable_id = visible[0]["id"]
+        for r in visible:
+            is_sel = (r["id"] == self._selected_craftable_id)
+            card = GlassCard(radius=10, active=is_sel, clickable=True)
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(10, 7, 10, 7)
+            cl.setSpacing(8)
+            pix = self.icon_cache.get(r["id"], 30, item=True, radius=6)
+            if pix:
+                ic = QLabel()
+                ic.setPixmap(pix)
+                ic.setFixedSize(30, 30)
+                cl.addWidget(ic)
+            mid = QVBoxLayout()
+            mid.setSpacing(2)
+            nr = QHBoxLayout()
+            nr.setSpacing(5)
+            nl = QLabel(r["name"])
+            nl.setFont(qfont(10, True))
+            nl.setStyleSheet(f"color: {GOLD_BRIGHT_HEX if is_sel else FG_HEX};")
+            nr.addWidget(nl)
+            tc = GOLD_BRIGHT_HEX if r["tier"] == "S" else (SUCCESS_HEX if r["tier"] == "A" else DANGER_HEX)
+            nr.addWidget(pill_badge(f"专家{r['tier']}级", color=tc))
+            nr.addStretch(1)
+            mid.addLayout(nr)
+            tl = QLabel(f"配方：{' + '.join(r['recipe_names'])} · {r['usage']}套主流阵核心使用")
+            tl.setStyleSheet(f"color: {MUTED_HEX}; font-size: 10px;")
+            mid.addWidget(tl)
+            cl.addLayout(mid, 1)
+            ql = QLabel(f"平替权重 {int(r['sub_quality']*100)}%")
+            ql.setStyleSheet(f"color: {tc}; font-size: 10.5px; font-weight: 700;")
+            cl.addWidget(ql)
+            card.clicked.connect(lambda cid=r["id"]: self._select_craftable(cid))
+            self.art_list_layout.addWidget(card)
+        self.art_list_layout.addStretch(1)
+        self._render_craftable_detail(self._selected_craftable_id)
+
+    def _select_craftable(self, cid: str):
+        self._selected_craftable_id = cid
+        self._refresh_artifacts_list()
+
+    def _render_craftable_detail(self, cid: str | None):
+        _clear_layout(self.art_detail_layout)
+        r = self._get_craftable_stats().get(cid) if cid else None
+        if not r:
+            return
+        hcard = GlassCard(radius=12, active=True, clickable=False)
+        hl = QHBoxLayout(hcard)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(12)
+        pix = self.icon_cache.get(r["id"], 48, item=True, radius=8)
+        if pix:
+            ic = QLabel()
+            ic.setPixmap(pix)
+            ic.setFixedSize(48, 48)
+            hl.addWidget(ic)
+        hcol = QVBoxLayout()
+        hcol.setSpacing(4)
+        nm = QLabel(r["name"])
+        nm.setFont(qfont(13, True))
+        nm.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+        hcol.addWidget(nm)
+        st = QLabel(f"TFT Academy 专家评级：{r['tier']} 级 · 合成配方：{' + '.join(r['recipe_names'])} · {r['usage']}套主流阵使用")
+        st.setStyleSheet(f"color: {FG_SOFT_HEX}; font-size: 11.5px;")
+        hcol.addWidget(st)
+        hl.addLayout(hcol, 1)
+        self.art_detail_layout.addWidget(hcard)
+
+        tcard = GlassCard(radius=11, clickable=False, tone="gold" if r["tier"] == "S" else None)
+        tl = QVBoxLayout(tcard)
+        tl.setContentsMargins(12, 10, 12, 10)
+        tl.setSpacing(6)
+        th = QLabel("★ 防幸存者偏差说明与实战定位")
+        th.setFont(qfont(10, True))
+        th.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+        tl.addWidget(th)
+        tip_l = QLabel(r["tip"])
+        tip_l.setWordWrap(True)
+        tip_l.setStyleSheet(f"color: {FG_HEX}; font-size: 12px; font-weight: 600;")
+        tl.addWidget(tip_l)
+        note_l = QLabel("普通成装不裸用全局均名（避免后期选秀白嫖造成水银/反甲虚高），改由冠军专家评级 + 目标阵内实测 Delta 联合判定。")
+        note_l.setWordWrap(True)
+        note_l.setStyleSheet(f"color: {MUTED_HEX}; font-size: 10.5px;")
+        tl.addWidget(note_l)
+        if r.get("description"):
+            dl = QLabel("属性效果：" + r["description"])
+            dl.setWordWrap(True)
+            dl.setStyleSheet(f"color: {MUTED_HEX}; font-size: 11px;")
+            tl.addWidget(dl)
+        self.art_detail_layout.addWidget(tcard)
+        self.art_detail_layout.addStretch(1)
+
     def _select_artifact(self, artifact_id: str):
         self._selected_artifact_id = artifact_id
+        self._artifact_mode = "artifacts"
+        if hasattr(self, "art_mode_switch"):
+            self.art_mode_switch.set_value("artifacts")
         self._refresh_artifacts_list()
 
     def _render_artifact_detail(self, artifact_id: str | None):
@@ -1441,6 +1734,9 @@ class QtS19ToolsDialog(QDialog):
         if not r:
             return
         from ..artifacts import _best_comps_for_artifact
+
+        grade = r.get("power_grade", "situational")
+        gc, gbg, gbd = self._grade_colors(grade)
 
         # Header card
         hcard = GlassCard(radius=12, active=True, clickable=False)
@@ -1452,7 +1748,7 @@ class QtS19ToolsDialog(QDialog):
             ic = QLabel()
             ic.setPixmap(pix)
             ic.setFixedSize(48, 48)
-            ic.setStyleSheet("border: 1.5px solid rgba(255, 179, 71, 0.75); border-radius: 8px;")
+            ic.setStyleSheet(f"border: 1.5px solid {gc}; border-radius: 8px;")
             hl.addWidget(ic)
         hcol = QVBoxLayout()
         hcol.setSpacing(4)
@@ -1462,28 +1758,38 @@ class QtS19ToolsDialog(QDialog):
         nm.setFont(qfont(13, True))
         nm.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
         top.addWidget(nm)
-        top.addWidget(pill_badge(f"{r['tier']} 级 · 均名 {r['avg']:.2f}", color=GOLD_BRIGHT_HEX))
+        top.addWidget(pill_badge(f"{r.get('grade_label', r['tier'])} · 均名 {r['avg']:.2f}", color=gc, bg=gbg, border=gbd))
+        if r.get("academy_tier"):
+            top.addWidget(pill_badge(f"专家 {r['academy_tier']} 级", color=FG_SOFT_HEX))
         top.addStretch(1)
         hcol.addLayout(top)
-        st = QLabel(f"前四率 {r['top4']*100:.1f}%  ·  吃鸡率 {r['win']*100:.1f}%  ·  样本 {r['count']:,}  ·  {r['tag']}")
+        st = QLabel(
+            f"双源综合 {int(round(r.get('power_score', 0.5)*100))}/100  ·  "
+            f"前四 {r['top4']*100:.1f}%  ·  吃鸡 {r['win']*100:.1f}%  ·  样本 {r['count']:,}"
+        )
         st.setStyleSheet(f"color: {FG_SOFT_HEX}; font-size: 11.5px;")
         hcol.addWidget(st)
         hl.addLayout(hcol, 1)
         self.art_detail_layout.addWidget(hcard)
 
-        # Practical S19 tip + official description
-        tcard = GlassCard(radius=11, clickable=False, tone="gold")
+        # Dual-source verdict + practical S19 tip
+        tcard = GlassCard(radius=11, clickable=False, tone="gold" if grade == "commit" else None)
         tl = QVBoxLayout(tcard)
         tl.setContentsMargins(12, 10, 12, 10)
         tl.setSpacing(5)
-        th = QLabel("★ S19 实战使用要点")
+        th = QLabel("★ 双源数据定性结论与实战要点")
         th.setFont(qfont(10, True))
-        th.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+        th.setStyleSheet(f"color: {gc};")
         tl.addWidget(th)
-        tip_lbl = QLabel(r["tip"] or r["tag"])
-        tip_lbl.setWordWrap(True)
-        tip_lbl.setStyleSheet(f"color: {FG_HEX}; font-size: 12px; font-weight: 600;")
-        tl.addWidget(tip_lbl)
+        verdict_lbl = QLabel(r.get("verdict_unlocked") or r["tag"])
+        verdict_lbl.setWordWrap(True)
+        verdict_lbl.setStyleSheet(f"color: {gc}; font-size: 12px; font-weight: 700;")
+        tl.addWidget(verdict_lbl)
+        if r.get("tip"):
+            tip_lbl = QLabel("机制思路：" + r["tip"])
+            tip_lbl.setWordWrap(True)
+            tip_lbl.setStyleSheet(f"color: {FG_HEX}; font-size: 11.5px;")
+            tl.addWidget(tip_lbl)
         if r.get("description"):
             dl = QLabel("属性效果：" + r["description"])
             dl.setWordWrap(True)
@@ -1491,23 +1797,46 @@ class QtS19ToolsDialog(QDialog):
             tl.addWidget(dl)
         self.art_detail_layout.addWidget(tcard)
 
-        # Signature S19 Champions
-        champs = r.get("champions") or []
-        if champs:
+        # Empirical MetaTFT Top-10 holders (distinct from theoretical candidates!)
+        emp_units = r.get("empirical_units") or []
+        if emp_units:
+            ecard = GlassCard(radius=11, clickable=False, tone="gold")
+            ecl = QVBoxLayout(ecard)
+            ecl.setContentsMargins(12, 10, 12, 10)
+            ecl.setSpacing(8)
+            eh = QLabel("★ MetaTFT 实证 Top-10 出装英雄（真实对局高频/高胜率实锤）")
+            eh.setFont(qfont(10, True))
+            eh.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+            ecl.addWidget(eh)
+            erow = QHBoxLayout()
+            erow.setSpacing(10)
+            for eu in emp_units[:6]:
+                uid = eu["unit_id"]
+                c_ent = (self.catalog.entities.get("champions") or {}).get(uid) or {}
+                u_obj = {"id": uid, "name": f"{eu['unit_name']} #{eu['rank']}", "cost": c_ent.get("cost", c_ent.get("tier", 1))}
+                erow.addWidget(ChampionPortrait(u_obj, self.icon_cache, size=42, show_name=True))
+            erow.addStretch(1)
+            ecl.addLayout(erow)
+            self.art_detail_layout.addWidget(ecard)
+
+        # Theoretical / domain S19 Champions
+        emp_id_set = set(r.get("empirical_unit_ids") or ())
+        extra_champs = [u for u in (r.get("champions") or []) if u not in emp_id_set]
+        if extra_champs:
             ccard = GlassCard(radius=11, clickable=False)
             ccl = QVBoxLayout(ccard)
             ccl.setContentsMargins(12, 10, 12, 10)
             ccl.setSpacing(8)
-            ch = QLabel("◆ 最佳佩戴 S19 核心英雄")
+            ch = QLabel("◆ 理论机制适配英雄（未进全服 Top-10，仅作锁阵内参考）")
             ch.setFont(qfont(10, True))
-            ch.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+            ch.setStyleSheet(f"color: {FG_SOFT_HEX};")
             ccl.addWidget(ch)
             prow = QHBoxLayout()
             prow.setSpacing(10)
-            for uid in champs[:6]:
+            for uid in extra_champs[:6]:
                 c_ent = (self.catalog.entities.get("champions") or {}).get(uid) or {}
                 u_obj = {"id": uid, "name": self.catalog.name(uid), "cost": c_ent.get("cost", c_ent.get("tier", 1))}
-                prow.addWidget(ChampionPortrait(u_obj, self.icon_cache, size=42, show_name=True))
+                prow.addWidget(ChampionPortrait(u_obj, self.icon_cache, size=40, show_name=True))
             prow.addStretch(1)
             ccl.addLayout(prow)
             self.art_detail_layout.addWidget(ccard)
@@ -1519,7 +1848,7 @@ class QtS19ToolsDialog(QDialog):
             rcl = QVBoxLayout(rcard)
             rcl.setContentsMargins(12, 9, 12, 9)
             rcl.setSpacing(6)
-            rh = QLabel("◆ 可直接替代以下常规神装（自动计入装备进度）")
+            rh = QLabel("◆ 可替代以下常规神装（锁阵时自动抵扣进度）")
             rh.setFont(qfont(10, True))
             rh.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
             rcl.addWidget(rh)
@@ -1539,24 +1868,361 @@ class QtS19ToolsDialog(QDialog):
             rcl.addLayout(irow)
             self.art_detail_layout.addWidget(rcard)
 
-        # Recommended pivot comps with 1-click Lock button
-        pivots = _best_comps_for_artifact(self.catalog, r["id"], r, source="metatft", limit=4)
+        # Recommended pivot comps (strictly gated by power_grade!)
+        if grade == "weak":
+            wcard = GlassCard(radius=11, clickable=False)
+            wl = QVBoxLayout(wcard)
+            wl.setContentsMargins(12, 10, 12, 10)
+            wh = QLabel("◆ 定阵建议：不建议围绕此神器定阵")
+            wh.setFont(qfont(10, True))
+            wh.setStyleSheet(f"color: {DANGER_HEX};")
+            wl.addWidget(wh)
+            wb = QLabel("该神器当前版本双源数据偏弱且无英雄实证进前 10，开四选一时优先选择 T0/T1 强神器；若被迫拿到仅作过渡补位。")
+            wb.setWordWrap(True)
+            wb.setStyleSheet(f"color: {FG_SOFT_HEX}; font-size: 11.5px;")
+            wl.addWidget(wb)
+            self.art_detail_layout.addWidget(wcard)
+        else:
+            pivots = _best_comps_for_artifact(self.catalog, r["id"], r, source="metatft", limit=4)
+            if pivots:
+                pcard = GlassCard(radius=11, clickable=False)
+                pcl = QVBoxLayout(pcard)
+                pcl.setContentsMargins(12, 10, 12, 10)
+                pcl.setSpacing(6)
+                ph_txt = {
+                    "commit": "◆ 拿到这件定阵级神器 · 推荐直通阵容",
+                    "strong": "◆ 顺手参考阵容（打工/补强好用，不必强定阵）",
+                    "specialist": "◆ 仅限以下实证特化阵容可发挥价值",
+                }.get(grade, "◆ 常规参考阵容（仅作补位过渡）")
+                ph = QLabel(ph_txt)
+                ph.setFont(qfont(10, True))
+                ph.setStyleSheet(f"color: {gc};")
+                pcl.addWidget(ph)
+                for p in pivots:
+                    pr = QHBoxLayout()
+                    pr.setSpacing(8)
+                    rep_s = f"（替 {p['replaces_name']}）" if p.get("replaces_name") else ""
+                    emp_tag = " [实证Top10]" if p.get("emp_hit") else ""
+                    pl = QLabel(f"<b>{p['name']}</b>  ·  均名 {p['avg']:.2f}  ·  给{p['holder_role']} {p['holder_name']}{rep_s}{emp_tag}")
+                    pl.setWordWrap(True)
+                    pl.setStyleSheet(f"color: {FG_HEX}; font-size: 11.5px;")
+                    pr.addWidget(pl, 1)
+                    if self.on_lock_comp:
+                        lb = QPushButton("锁定此阵")
+                        lb.setProperty("variant", "gold")
+                        lb.setFixedHeight(26)
+                        lb.clicked.connect(lambda _=False, cid=p["id"]: self.on_lock_comp(cid))
+                        pr.addWidget(lb)
+                    pcl.addLayout(pr)
+                self.art_detail_layout.addWidget(pcard)
+
+        self.art_detail_layout.addStretch(1)
+
+    # =====================================================================
+    # TAB 5: S19 EMBLEM INTELLIGENCE & PIVOT SIMULATOR (ALL 22 EMBLEMS)
+    # =====================================================================
+
+    def _build_emblems_page(self) -> QWidget:
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.emb_search = QLineEdit()
+        self.emb_search.setPlaceholderText("搜索纹章 / 羁绊名称 / 合成散件（如：舞者、护卫、K/DA、经纪人）…")
+        self.emb_search.textChanged.connect(lambda _: self._refresh_emblems_list())
+        bar.addWidget(self.emb_search, 1)
+
+        self.emb_filter_switch = SegmentedSwitch(
+            {
+                "all": "全部 22 纹章",
+                "craftable": "可合成",
+                "uncraftable": "不可合成",
+                "delta": "有实测Delta",
+            },
+            initial="all",
+        )
+        self.emb_filter_switch.changed.connect(self._set_emblem_filter)
+        bar.addWidget(self.emb_filter_switch)
+        root.addLayout(bar)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        left_inner = QWidget()
+        left_inner.setStyleSheet("background: transparent;")
+        self.emb_list_layout = QVBoxLayout(left_inner)
+        self.emb_list_layout.setContentsMargins(0, 2, 6, 8)
+        self.emb_list_layout.setSpacing(6)
+        left_scroll.setWidget(left_inner)
+
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_inner = QWidget()
+        right_inner.setStyleSheet("background: transparent;")
+        self.emb_detail_layout = QVBoxLayout(right_inner)
+        self.emb_detail_layout.setContentsMargins(6, 2, 4, 8)
+        self.emb_detail_layout.setSpacing(10)
+        right_scroll.setWidget(right_inner)
+
+        splitter.addWidget(left_scroll)
+        splitter.addWidget(right_scroll)
+        splitter.setSizes([450, 590])
+        root.addWidget(splitter, 1)
+        return page
+
+    def _set_emblem_filter(self, fkey: str):
+        self._emblem_filter = fkey
+        self._refresh_emblems_list()
+
+    def _get_emblem_stats(self) -> dict:
+        if self._emblem_stats_cache is None and self.catalog:
+            from ..item_intelligence import emblem_stats_table
+            self._emblem_stats_cache = emblem_stats_table(self.catalog)
+        return self._emblem_stats_cache or {}
+
+    def _refresh_emblems_view(self):
+        if not self.catalog:
+            return
+        self._refresh_emblems_list()
+
+    def _refresh_emblems_list(self):
+        _clear_layout(self.emb_list_layout)
+        tbl = self._get_emblem_stats()
+        query = (self.emb_search.text() if hasattr(self, "emb_search") else "").strip().casefold()
+        fk = self._emblem_filter
+
+        rows = sorted(tbl.values(), key=lambda r: (-float(r["power_score"]), r["avg"], r["name"]))
+        visible = []
+        for r in rows:
+            if fk == "craftable" and not r.get("craftable"):
+                continue
+            if fk == "uncraftable" and r.get("craftable"):
+                continue
+            if fk == "delta" and not r.get("empirical_builds"):
+                continue
+            if query:
+                hay = f"{r['name']} {r['trait_name']} {' '.join(r.get('recipe_names') or ())}".casefold()
+                if query not in hay:
+                    continue
+            visible.append(r)
+
+        if not visible:
+            empty = QLabel("未找到匹配的纹章。")
+            empty.setStyleSheet(f"color: {MUTED_HEX}; padding: 28px 10px;")
+            self.emb_list_layout.addWidget(empty)
+            self.emb_list_layout.addStretch(1)
+            return
+
+        if self._selected_emblem_id not in {r["id"] for r in visible}:
+            self._selected_emblem_id = visible[0]["id"]
+
+        for r in visible:
+            is_sel = (r["id"] == self._selected_emblem_id)
+            card = GlassCard(radius=10, active=is_sel, clickable=True)
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(10, 7, 10, 7)
+            cl.setSpacing(8)
+            pix = self.icon_cache.get(r["id"], 30, item=True, radius=6)
+            if pix:
+                ic = QLabel()
+                ic.setPixmap(pix)
+                ic.setFixedSize(30, 30)
+                cl.addWidget(ic)
+            mid = QVBoxLayout()
+            mid.setSpacing(2)
+            nr = QHBoxLayout()
+            nr.setSpacing(5)
+            nl = QLabel(r["name"])
+            nl.setFont(qfont(10, True))
+            nl.setStyleSheet(f"color: {GOLD_BRIGHT_HEX if is_sel else FG_HEX};")
+            nr.addWidget(nl)
+            tc = GOLD_BRIGHT_HEX if r["tier"] == "S" else (SUCCESS_HEX if r["tier"] == "A" else (DANGER_HEX if r["tier"] == "C" else FG_SOFT_HEX))
+            nr.addWidget(pill_badge(f"综合{r['tier']}", color=tc))
+            if r.get("academy_tier"):
+                nr.addWidget(pill_badge(f"专家{r['academy_tier']}", color=FG_SOFT_HEX))
+            if r.get("survivorship_biased"):
+                nr.addWidget(pill_badge("史密奇偏差", color=WARN_HEX, bg=WARN_BG, border="rgba(255,184,108,0.45)"))
+            elif isinstance(r.get("best_delta"), (int, float)):
+                nr.addWidget(pill_badge(f"Δ{r['best_delta']:+.2f}", color=SUCCESS_HEX, bg=SUCCESS_BG, border="rgba(72,199,142,0.45)"))
+            nr.addStretch(1)
+            mid.addLayout(nr)
+            rec_s = " + ".join(r["recipe_names"]) if r.get("craftable") else "不可合成（纹章之书/海克斯）"
+            tl = QLabel(rec_s)
+            tl.setStyleSheet(f"color: {MUTED_HEX}; font-size: 10px;")
+            mid.addWidget(tl)
+            cl.addLayout(mid, 1)
+
+            sc = QVBoxLayout()
+            sc.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            sc.setSpacing(1)
+            al = QLabel(f"均名 {r['avg']:.2f}")
+            al.setFont(qfont(10, True))
+            al.setStyleSheet(f"color: {tc};")
+            sc.addWidget(al)
+            wl = QLabel(f"前四 {r['top4']*100:.1f}%")
+            wl.setStyleSheet(f"color: {MUTED_HEX}; font-size: 10px;")
+            sc.addWidget(wl)
+            cl.addLayout(sc)
+
+            card.clicked.connect(lambda eid=r["id"]: self._select_emblem(eid))
+            self.emb_list_layout.addWidget(card)
+        self.emb_list_layout.addStretch(1)
+        self._render_emblem_detail(self._selected_emblem_id)
+
+    def _select_emblem(self, eid: str):
+        self._selected_emblem_id = eid
+        self._refresh_emblems_list()
+
+    def _render_emblem_detail(self, eid: str | None):
+        _clear_layout(self.emb_detail_layout)
+        tbl = self._get_emblem_stats()
+        r = tbl.get(eid) if eid else None
+        if not r:
+            return
+        from ..comp_library import CompLibrary
+        from ..item_intelligence import best_comps_for_emblem, evaluate_emblem_for_comp
+
+        tc = GOLD_BRIGHT_HEX if r["tier"] == "S" else (SUCCESS_HEX if r["tier"] == "A" else (DANGER_HEX if r["tier"] == "C" else FG_SOFT_HEX))
+
+        # 1) Header card
+        hcard = GlassCard(radius=12, active=True, clickable=False)
+        hl = QHBoxLayout(hcard)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(12)
+        pix = self.icon_cache.get(r["id"], 48, item=True, radius=8)
+        if pix:
+            ic = QLabel()
+            ic.setPixmap(pix)
+            ic.setFixedSize(48, 48)
+            ic.setStyleSheet(f"border: 1.5px solid {tc}; border-radius: 8px;")
+            hl.addWidget(ic)
+        hcol = QVBoxLayout()
+        hcol.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        nm = QLabel(r["name"])
+        nm.setFont(qfont(13, True))
+        nm.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+        top.addWidget(nm)
+        top.addWidget(pill_badge(f"综合 {r['tier']} 级 · 均名 {r['avg']:.2f}", color=tc))
+        if r.get("academy_tier"):
+            top.addWidget(pill_badge(f"专家 {r['academy_tier']} 级", color=FG_SOFT_HEX))
+        top.addStretch(1)
+        hcol.addLayout(top)
+        bps_s = "/".join(str(b) for b in (r.get("breakpoints") or ()))
+        rec_s = " + ".join(r["recipe_names"]) if r.get("craftable") else "不可合成（纹章之书 / 专属海克斯）"
+        st = QLabel(f"羁绊：{r['trait_name']}（档位 {bps_s or '-'}）  ·  获取：{rec_s}")
+        st.setStyleSheet(f"color: {FG_SOFT_HEX}; font-size: 11.5px;")
+        hcol.addWidget(st)
+        st2 = QLabel(f"前四率 {r['top4']*100:.1f}%  ·  吃鸡率 {r['win']*100:.1f}%  ·  样本 {r['count']:,}")
+        st2.setStyleSheet(f"color: {MUTED_HEX}; font-size: 11px;")
+        hcol.addWidget(st2)
+        hl.addLayout(hcol, 1)
+        self.emb_detail_layout.addWidget(hcard)
+
+        # 1.5) Survivorship Bias warning card when MetaTFT raw avg is inflated by Smeech Lv9 prints
+        if r.get("bias_note"):
+            bcard = GlassCard(radius=11, clickable=False)
+            bl_lay = QVBoxLayout(bcard)
+            bl_lay.setContentsMargins(12, 9, 12, 9)
+            bl_lay.setSpacing(4)
+            bh = QLabel("⚠️ 史密奇 / 后期幸存者偏差纠偏提示")
+            bh.setFont(qfont(10, True))
+            bh.setStyleSheet(f"color: {WARN_HEX};")
+            bl_lay.addWidget(bh)
+            bt = QLabel(r["bias_note"])
+            bt.setWordWrap(True)
+            bt.setStyleSheet(f"color: {FG_HEX}; font-size: 11.5px;")
+            bl_lay.addWidget(bt)
+            self.emb_detail_layout.addWidget(bcard)
+
+        # 2) Empirical MetaTFT Delta builds
+        emp_b = r.get("empirical_builds") or []
+        if emp_b:
+            ecard = GlassCard(radius=11, clickable=False, tone="gold")
+            ecl = QVBoxLayout(ecard)
+            ecl.setContentsMargins(12, 10, 12, 10)
+            ecl.setSpacing(6)
+            eh = QLabel("★ MetaTFT 实测质变 Delta（真实对局名次提升实证）")
+            eh.setFont(qfont(10, True))
+            eh.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+            ecl.addWidget(eh)
+            for b in emp_b[:4]:
+                sm_tag = f" <span style='color:{WARN_HEX};'>[含9级史密奇偏差]</span>" if b.get("smeech_biased") else ""
+                bl = QLabel(
+                    f"<b>{b['comp_name']}</b> · 携带者 <b>{b['unit_name']}</b> · "
+                    f"均名 <b>{b['avg']:.2f}</b> · <span style='color:{SUCCESS_HEX};'><b>Δ{b['delta']:+.2f}</b></span>"
+                    f"（{b['count']:,} 场）{sm_tag}"
+                )
+                bl.setWordWrap(True)
+                bl.setStyleSheet(f"color: {FG_HEX}; font-size: 11.5px;")
+                ecl.addWidget(bl)
+            self.emb_detail_layout.addWidget(ecard)
+
+        # 3) Interactive Target-Comp Breakpoint & Holder Simulator
+        sim_card = GlassCard(radius=11, clickable=False)
+        sl = QVBoxLayout(sim_card)
+        sl.setContentsMargins(12, 10, 12, 10)
+        sl.setSpacing(6)
+        sh = QLabel("◆ 目标阵容实时模拟器（测算给谁穿 / 跨几羁绊 / 可下哪张低费）")
+        sh.setFont(qfont(10, True))
+        sh.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
+        sl.addWidget(sh)
+
+        combo = QComboBox()
+        lib = CompLibrary(self.catalog, "metatft")
+        all_entries = lib.entries("placement", limit=None)
+        locked_id = self.get_target_comp() if self.get_target_comp else None
+        sel_idx = 0
+        for idx, ent in enumerate(all_entries):
+            combo.addItem(f"{ent['name']}", ent["id"])
+            if locked_id and str(ent["id"]) == str(locked_id):
+                sel_idx = idx
+        sim_out = QLabel()
+        sim_out.setWordWrap(True)
+        sim_out.setStyleSheet(f"color: {FG_HEX}; font-size: 11.5px; padding: 4px 2px;")
+
+        def _update_sim():
+            cid = combo.currentData()
+            det = lib.details(cid) if cid else None
+            ev_s = evaluate_emblem_for_comp(self.catalog, r["id"], det, emblem_table=tbl)
+            tag = ev_s.get("fit_tag") or "评估"
+            extra = f"\n{ev_s['advice_line']}" if ev_s.get("advice_line") else ""
+            sim_out.setText(f"[{tag}] {ev_s['summary']}{extra}")
+
+        combo.currentIndexChanged.connect(lambda _: _update_sim())
+        if combo.count() > 0:
+            combo.setCurrentIndex(sel_idx)
+            _update_sim()
+        sl.addWidget(combo)
+        sl.addWidget(sim_out)
+        self.emb_detail_layout.addWidget(sim_card)
+
+        # 4) Best Pivot Comps Top 5 (with 1-click lock!)
+        pivots = best_comps_for_emblem(self.catalog, r["id"], source="metatft", limit=5, emblem_table=tbl)
         if pivots:
             pcard = GlassCard(radius=11, clickable=False)
             pcl = QVBoxLayout(pcard)
             pcl.setContentsMargins(12, 10, 12, 10)
             pcl.setSpacing(6)
-            ph = QLabel("◆ 拿到这件神器推荐直通阵容")
+            ph = QLabel("◆ 拿到此纹章 · 最强直通阵容 Top 5")
             ph.setFont(qfont(10, True))
             ph.setStyleSheet(f"color: {GOLD_BRIGHT_HEX};")
             pcl.addWidget(ph)
             for p in pivots:
                 pr = QHBoxLayout()
                 pr.setSpacing(8)
-                rep_s = f"（替 {p['replaces_name']}）" if p.get("replaces_name") else ""
-                pl = QLabel(f"<b>{p['name']}</b>  ·  均名 {p['avg']:.2f}  ·  给{p['holder_role']} {p['holder_name']}{rep_s}")
+                src_tag = " [专家阵]" if p.get("source") == "academy" else ""
+                pl = QLabel(f"<b>{p['name']}</b>{src_tag} · 均名 {p['avg']:.2f}<br><span style='color:{FG_SOFT_HEX};'>{p['summary']}</span>")
                 pl.setWordWrap(True)
-                pl.setStyleSheet(f"color: {FG_HEX}; font-size: 11.5px;")
+                pl.setStyleSheet(f"color: {FG_HEX}; font-size: 11px;")
                 pr.addWidget(pl, 1)
                 if self.on_lock_comp:
                     lb = QPushButton("锁定此阵")
@@ -1565,6 +2231,6 @@ class QtS19ToolsDialog(QDialog):
                     lb.clicked.connect(lambda _=False, cid=p["id"]: self.on_lock_comp(cid))
                     pr.addWidget(lb)
                 pcl.addLayout(pr)
-            self.art_detail_layout.addWidget(pcard)
+            self.emb_detail_layout.addWidget(pcard)
 
-        self.art_detail_layout.addStretch(1)
+        self.emb_detail_layout.addStretch(1)

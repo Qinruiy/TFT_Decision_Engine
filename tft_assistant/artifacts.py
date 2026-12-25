@@ -5,6 +5,14 @@ from functools import lru_cache
 import re
 
 from .comp_library import CompLibrary
+from .item_intelligence import (
+    classify_artifact_power,
+    comp_item_delta,
+    compare_emblem_choices,
+    craftable_stats_table,
+    mine_signature_holders,
+    radiant_stats_table,
+)
 from .overlay_model import core_gear, secondary_gear
 from .visual_attributes import base_item_id
 
@@ -77,7 +85,7 @@ _ARTIFACT_SYNERGY_RULES: dict[str, list[tuple[tuple[str, ...], str]]] = {
     "DA_Artifact_Fishbones": [
         (("DA_InfinityEdge", "DA_GuinsoosRageblade", "DA_Deathblade"), "安全射程拉满输出"),
     ],
-    "DA_Artifact_RapidFirecannon": [
+    "DA_Artifact_RapidFireCannon": [
         (("DA_InfinityEdge", "DA_GuinsoosRageblade", "DA_Deathblade", "DA_Bloodthirster"), "远距离安全输出或近战无伤打人"),
     ],
     "DA_Artifact_SnipersFocus": [
@@ -99,47 +107,7 @@ _SHRED_MR_ITEMS = frozenset({"DA_VoidStaff", "DA_IonicSpark", "DA_Artifact_Bligh
 _SUNDER_ARMOR_ITEMS = frozenset({"DA_LastWhisper", "DA_Evenshroud"})
 _BURN_WOUND_ITEMS = frozenset({"DA_SunfireCape", "DA_Morellonomicon", "DA_RedBuff"})
 _SUSTAIN_ITEMS = frozenset({"DA_Bloodthirster", "DA_HandOfJustice", "DA_HextechGunblade", "DA_Artifact_DeathsDefiance", "DA_Artifact_WitsEnd"})
-_PURE_AS_ITEMS = frozenset({"DA_GuinsoosRageblade", "DA_RedBuff", "DA_NashorsTooth", "DA_KrakensFury", "DA_Artifact_GamblersBlade", "DA_Artifact_RapidFirecannon"})
-
-# Curated Radiant (光明装) strength tiers & 1-line tips for Radiant Armory 5-choice
-_RADIANT_TIER_META: dict[str, tuple[str, float, str]] = {
-    "DA_GargoyleStoneplate_Radiant": ("S", 3.88, "T0顶级光明前排：单顶双抗与秒回血质变，任意主坦通吃"),
-    "DA_WarmogsArmorRadiant": ("S", 3.92, "T0顶级光明肉装：巨额生命值+百分比回血，前排坦度翻倍"),
-    "DA_GuinsoosRagebladeRadiant": ("S", 3.90, "T0攻速核心神装：叠速翻倍，攻速主C直接起飞"),
-    "DA_JeweledGauntletRadiant": ("S", 3.95, "T0法爆爆发神装：超高法强与暴击倍率，法系主C首选"),
-    "DA_SpearOfShojinRadiant": ("S", 3.96, "T0启动神装：超高回蓝与双攻，技能主C无缝施法"),
-    "DA_InfinityEdgeRadiant": ("S", 3.98, "T0物理暴击神装：高额物攻+100%暴击伤害质变"),
-    "DA_BloodthirsterRadiant": ("S", 4.00, "T0战士续航神装：超厚护盾与高全能吸血，近战主C不死"),
-    "DA_SteraksGageRadiant": ("S", 4.02, "T0近战血手：巨额血盾与攻击力，战士主C极强"),
-    "DA_DragonsClawRadiant": ("S", 4.03, "高魔抗+高频最大生命回血，法系大环境最强前排"),
-    "DA_SpiritVisage_Radiant": ("S", 4.04, "高额免伤+持续百分比回血，单顶主坦越打越肉"),
-    "DA_AdaptiveHelm_Radiant": ("S", 4.05, "前排双抗/后排高速回蓝两开花，极度百搭"),
-    "DA_MorellonomiconRadiant": ("A", 4.08, "高法强+全屏持久重伤，大范围技能副C/主C极佳"),
-    "DA_RedBuffRadiant": ("A", 4.09, "超高攻速+全队增伤重伤，射手与攻速核百搭"),
-    "DA_CrownguardRadiant": ("A", 4.10, "开局超厚护盾+破盾高法强，法坦主坦绝配"),
-    "DA_TitansResolveRadiant": ("A", 4.11, "满层巨额双攻双抗与免控，近战战士叠满无敌"),
-    "DA_RabadonsDeathcap_Radiant": ("A", 4.12, "纯法强数值天花板，吃高法强系数的主C收益极高"),
-    "DA_HandOfJusticeRadiant": ("A", 4.13, "同时享双攻双爆与高吸血，刺客/战士/法核通吃"),
-    "DA_HextechGunbladeRadiant": ("A", 4.14, "高额双攻同时大幅奶前排主坦，保前排神装"),
-    "DA_NashorsToothRadiant": ("A", 4.14, "施法后超高攻速回蓝循环，法系主C强力启动件"),
-    "DA_GiantSlayer_Radiant": ("A", 4.15, "高双攻+对前排巨额增伤，后期过肉神装"),
-    "DA_StrikersFlailRadiant": ("A", 4.15, "暴击触发高额全伤加成，配无尽/法爆输出爆炸"),
-    "DA_BlueBuffRadiant": ("A", 4.16, "低蓝条法核无限连发技能，启动极快"),
-    "DA_ArchangelsStaffRadiant": ("A", 4.16, "残局无限叠法强毁天灭地，慢节奏阵极强"),
-    "DA_KrakensFury_Radiant": ("A", 4.17, "普攻持续叠加高额攻击力，长线射手大杀器"),
-    "DA_ThiefsGlovesRadiant": ("A", 4.12, "每回合随机两件光明装，给空装高费五费副C极赚"),
-    "DA_ProtectorsVowRadiant": ("A", 4.18, "开局秒放技能+高双抗护盾，功能控场前排极强"),
-    "DA_SteadfastHeartRadiant": ("A", 4.18, "全程高额减伤，硬抗集火极稳"),
-    "DA_BrambleVestRadiant": ("A", 4.19, "克制物理暴击阵，高护甲+反伤清场"),
-    "DA_SunfireCape_Radiant": ("B", 4.22, "大范围高频灼烧重伤，前中期连胜强势"),
-    "DA_IonicSparkRadiant": ("B", 4.22, "大范围减魔抗+高额电击反伤，法阵前排核心功能装"),
-    "DA_EvenshroudRadiant": ("B", 4.23, "大范围破甲+高双抗，物理阵主坦核心功能装"),
-    "DA_VoidStaffRadiant": ("B", 4.24, "高攻速法强+群体削魔抗，法阵缺破魔抗时必拿"),
-    "DA_LastWhisperRadiant": ("B", 4.24, "高攻速暴击+群体破甲，物理阵缺破甲时必拿"),
-    "DA_DeathbladeRadiant": ("B", 4.21, "超高面板物理攻击力，吃纯AD倍率射手很猛"),
-    "DA_EdgeOfNightRadiant": ("B", 4.25, "不可选中脱仇恨+高攻速物攻，近战刺客防集火"),
-    "DA_QuicksilverRadiant": ("B", 4.26, "超长免控+持续叠攻速，怕控制的近战主C必选"),
-}
+_PURE_AS_ITEMS = frozenset({"DA_GuinsoosRageblade", "DA_RedBuff", "DA_NashorsTooth", "DA_KrakensFury", "DA_Artifact_GamblersBlade", "DA_Artifact_RapidFireCannon"})
 
 
 def _collect_held_base_items(scan: dict | None) -> list[str]:
@@ -172,9 +140,9 @@ ARTIFACT_PROFILES: dict[str, dict] = {
     "DA_Artifact_BlightingJewel": {
         "role": "carry_ap",
         "tag": "高频法伤削魔抗回蓝",
-        "replaces": ["DA_VoidStaff", "DA_JeweledGauntlet", "DA_ArchangelsStaff", "DA_SpearOfShojin"],
-        "champions": ["DA_Malzahar19", "DA_Mel19", "DA_Teemo19", "DA_Taliyah19", "DA_19_Ahri", "DA_Syndra19"],
-        "tip": "持续多段法伤英雄最强神器：快速把前排魔抗削至 0 后每次伤害狂回蓝，给玛尔扎哈/提莫/梅尔质变。",
+        "replaces": ["DA_VoidStaff", "DA_Morellonomicon", "DA_JeweledGauntlet", "DA_ArchangelsStaff", "DA_SpearOfShojin"],
+        "champions": ["DA_Seraphine19_Indie", "DA_Mel19", "DA_Yuumi19", "DA_Malzahar19", "DA_Teemo19", "DA_Bard19", "DA_Taliyah19"],
+        "tip": "持续多段/全屏法伤最强神器：快速把魔抗削至 0 后每次伤害狂回蓝，给萨勒芬妮/梅尔/悠米/玛尔扎哈质变。",
     },
     "DA_Artifact_TitanicHydra": {
         "role": "carry_melee",
@@ -215,8 +183,8 @@ ARTIFACT_PROFILES: dict[str, dict] = {
         "role": "tank",
         "tag": "双抗转全队护盾主坦神装",
         "replaces": ["DA_GargoyleStoneplate", "DA_BrambleVest", "DA_DragonsClaw", "DA_Crownguard"],
-        "champions": ["DA_Yorick19", "DA_Garen19", "DA_Leona19", "DA_Rell19", "DA_Thresh19", "DA_KSante19"],
-        "tip": "双抗越高护盾越厚，直接给高双抗主坦（蕾欧娜/约里克/锤石/芮尔/盖伦），配石像鬼板甲绝配。",
+        "champions": ["DA_Nasus19", "DA_Amumu19", "DA_Yorick19", "DA_Garen19", "DA_Leona19", "DA_Braum19", "DA_Thresh19"],
+        "tip": "双抗越高护盾越厚，直接给高双抗主坦（内瑟斯/阿木木/布隆/约里克/盖伦），配石像鬼板甲绝配。",
     },
     "DA_Artifact_WitsEnd": {
         "role": "carry_as",
@@ -271,8 +239,8 @@ ARTIFACT_PROFILES: dict[str, dict] = {
         "role": "carry_ap",
         "tag": "眩晕控制触发雷击百分比真伤",
         "replaces": ["DA_Morellonomicon", "DA_JeweledGauntlet", "DA_ArchangelsStaff", "DA_ProtectorsVow"],
-        "champions": ["DA_Thresh19", "DA_Alistar19", "DA_Amumu19", "DA_Zac19", "DA_Nautilus19", "DA_Rakan19"],
-        "tip": "只给带稳定群体/高频眩晕控制的弈子（锤石/扎克/阿木木/洛/阿利斯塔），没控制千万别乱给。",
+        "champions": ["DA_Alistar19", "DA_Kennen19", "DA_Thresh19", "DA_Amumu19", "DA_Zac19", "DA_Braum19", "DA_Rakan19"],
+        "tip": "只给带稳定群体/高频眩晕控制的弈子（阿利斯塔/凯南/锤石/阿木木/扎克/布隆），没控制千万别乱给。",
     },
     "DA_Artifact_Dawncore": {
         "role": "carry_ap",
@@ -401,53 +369,44 @@ def _strip_html(text: str) -> str:
 
 
 def artifact_stats_table(catalog) -> dict[str, dict]:
-    """Compute real S19 placement stats (avg, top4, win, count, tier S/A/B/C) for all 32 artifacts."""
+    """Compute dual-source S19 stats, empirical unit proofs, and 5-tier power grades for all 32 artifacts."""
     items = (catalog.entities.get("items") or {}) if catalog else {}
-    raw_results = ((catalog.pack.get("raw") or {}).get("items_stats") or {}).get("results") or [] if catalog else []
-    places_by_id = {
-        r["itemName"]: r.get("places")
-        for r in raw_results
-        if isinstance(r, dict) and r.get("itemName") and isinstance(r.get("places"), list)
-    }
+    known_champs = (catalog.entities.get("champions") or {}) if catalog else {}
 
     table: dict[str, dict] = {}
     for iid, ent in items.items():
         if not is_artifact_item(iid):
             continue
-        places = places_by_id.get(iid) or []
-        cnt = sum(places) if len(places) == 8 else 0
-        # Mild Bayesian smoothing toward 4.5 with prior=100 games so low-sample patches stay sane.
-        if cnt > 0:
-            avg = (sum((idx + 1) * c for idx, c in enumerate(places)) + 4.5 * 100) / (cnt + 100)
-            top4 = sum(places[:4]) / cnt
-            win = places[0] / cnt
-        else:
-            avg, top4, win = 4.35, 0.52, 0.13
-
-        if avg <= 4.10:
-            tier, base_score = "S", 4.0
-        elif avg <= 4.26:
-            tier, base_score = "A", 3.0
-        elif avg <= 4.40:
-            tier, base_score = "B", 2.0
-        else:
-            tier, base_score = "C", 1.0
-
+        pw = classify_artifact_power(catalog, iid)
         prof = ARTIFACT_PROFILES.get(iid) or {}
+        emp_ids = list(pw["empirical_unit_ids"])
+        # Merge: 1) empirical MetaTFT Top-10 artifact holders, 2) curated domain anchors,
+        # 3) auto-mined MetaTFT item-signature champions (eliminates manual omission blind spots!).
+        curated = [u for u in (prof.get("champions") or []) if u in known_champs]
+        mined = mine_signature_holders(catalog, iid, limit=8)
+        merged_champs = list(dict.fromkeys(emp_ids + curated + mined))
+        base_score = round(pw["power_score"] * 4.0, 2)
         table[iid] = {
             "id": iid,
             "name": ent.get("name") or catalog.name(iid),
             "description": _strip_html(ent.get("description") or ""),
-            "count": int(cnt),
-            "avg": round(avg, 2),
-            "top4": round(top4, 4),
-            "win": round(win, 4),
-            "tier": tier,
+            "count": pw["count"],
+            "avg": pw["avg"],
+            "top4": pw["top4"],
+            "win": pw["win"],
+            "tier": pw["tier"],
+            "academy_tier": pw["academy_tier"],
+            "power_score": pw["power_score"],
+            "power_grade": pw["power_grade"],
+            "grade_label": pw["grade_label"],
+            "verdict_unlocked": pw["verdict_unlocked"],
+            "empirical_units": pw["empirical_units"],
+            "empirical_unit_ids": emp_ids,
             "base_score": base_score,
             "role": prof.get("role", "flex"),
             "tag": prof.get("tag", "奥恩神器"),
             "replaces": list(prof.get("replaces") or []),
-            "champions": [u for u in (prof.get("champions") or []) if u in (catalog.entities.get("champions") or {})],
+            "champions": merged_champs,
             "tip": prof.get("tip", ""),
         }
     return table
@@ -475,13 +434,14 @@ def _comp_role_slots(comp_details: dict, catalog) -> list[dict]:
 
 
 def _best_comps_for_artifact(catalog, artifact_id: str, stats_row: dict, source: str = "metatft", limit: int = 3) -> list[dict]:
-    """Find the top S19 comps that spike hardest with a given artifact."""
+    """Find the top S19 comps that pair best with a given artifact (prioritizing empirical unit_items holders)."""
     if not catalog:
         return []
     lib = CompLibrary(catalog, source if source in ("metatft", "academy") else "metatft")
+    emp_champs = set(stats_row.get("empirical_unit_ids") or ())
     sig_champs = set(stats_row.get("champions") or ())
-    rep_set = set(stats_row.get("replaces") or ())
     role = stats_row.get("role", "flex")
+    grade = stats_row.get("power_grade", "situational")
     scored = []
     for cid in lib.comps:
         det = lib.details(cid)
@@ -501,18 +461,24 @@ def _best_comps_for_artifact(catalog, artifact_id: str, stats_row: dict, source:
                 or (role == "tank" and is_tank)
                 or (role != "tank" and is_carry)
             )
+            emp_hit = uid in emp_champs
             sig_hit = uid in sig_champs
+            # For specialist artifacts (e.g. Rapid Firecannon), only consider empirical holders as pivot targets!
+            if grade == "specialist" and not emp_hit:
+                continue
             rep_hit = next((iid for iid in (stats_row.get("replaces") or ()) if iid in sl["item_ids"]), None)
             pts = 0.0
-            if sig_hit:
-                pts += 2.2 if is_primary else 1.1
+            if emp_hit:
+                pts += 2.8 if is_primary else 1.5
+            elif sig_hit:
+                pts += 1.9 if is_primary else (1.55 if rep_hit else 0.95)
             if role_ok and rep_hit:
-                pts += 1.0 if is_primary else 0.45
+                pts += 0.9 if is_primary else 0.65
             elif role_ok and is_primary:
-                pts += 0.35
+                pts += 0.30
             if pts > 0 and (best_match is None or pts > best_match[0]):
-                best_match = (pts, sl, rep_hit, sig_hit)
-        if best_match and best_match[0] >= 1.5:
+                best_match = (pts, sl, rep_hit, emp_hit or sig_hit, emp_hit)
+        if best_match and best_match[0] >= 1.4:
             st = det.get("stats") or {}
             c_avg = float(st["avg"]) if isinstance(st.get("avg"), (int, float)) else 4.6
             scored.append({
@@ -525,7 +491,8 @@ def _best_comps_for_artifact(catalog, artifact_id: str, stats_row: dict, source:
                 "replaces_id": best_match[2],
                 "replaces_name": catalog.name(best_match[2]) if best_match[2] else None,
                 "sig_hit": best_match[3],
-                "_score": best_match[0] + max(0.0, (4.8 - c_avg) * 0.45),
+                "emp_hit": best_match[4],
+                "_score": best_match[0] + max(0.0, (4.8 - c_avg) * 0.55),
             })
     scored.sort(key=lambda r: (-r["_score"], r["avg"], r["name"]))
     return scored[:limit]
@@ -584,17 +551,29 @@ def recommend_artifact_for_comp(
         if len(sustain_hits) >= 2:
             conflict_note = "已有2件续航装，定位重叠建议转给副C/副坦"
             conflict_penalty = 0.35
-    if not conflict_note and artifact_id in ("DA_Artifact_GamblersBlade", "DA_Artifact_RapidFirecannon"):
+    if not conflict_note and artifact_id in ("DA_Artifact_GamblersBlade", "DA_Artifact_RapidFireCannon"):
         as_hits = [x for x in held_list if x in _PURE_AS_ITEMS]
         if len(as_hits) >= 2:
             conflict_note = "已有2件攻速装，缺爆发/保命时注意别溢出"
             conflict_penalty = 0.30
+
+    grade = info.get("power_grade", "situational")
+    grade_label = info.get("grade_label", "补位T2")
+    power_score = float(info.get("power_score", 0.5))
+    emp_champs = set(info.get("empirical_unit_ids") or ())
 
     base_advice = f"✨ {synergy_note}" if synergy_note else (f"⚠️ {conflict_note}" if conflict_note else None)
     base_out = {
         "id": artifact_id,
         "name": info["name"],
         "tier": info["tier"],
+        "academy_tier": info.get("academy_tier"),
+        "power_score": power_score,
+        "power_grade": grade,
+        "grade_label": grade_label,
+        "verdict_unlocked": info.get("verdict_unlocked", ""),
+        "empirical_units": info.get("empirical_units") or [],
+        "empirical_unit_ids": list(emp_champs),
         "avg": info["avg"],
         "top4": info["top4"],
         "win": info["win"],
@@ -613,7 +592,7 @@ def recommend_artifact_for_comp(
         "synergy_note": synergy_note,
         "conflict_note": conflict_note,
         "advice_line": base_advice,
-        "reason": info["tip"] or info["tag"],
+        "reason": info.get("verdict_unlocked") or info["tip"] or info["tag"],
     }
     if not comp_details:
         return base_out
@@ -628,6 +607,7 @@ def recommend_artifact_for_comp(
     best_rep_unbuilt = False
     best_rep_already_built = False
     best_sig = False
+    best_emp = False
 
     _PURE_AD_CORE_ITEMS = frozenset({
         "DA_Deathblade", "DA_InfinityEdge", "DA_LastWhisper", "DA_KrakenSlayer",
@@ -659,34 +639,42 @@ def recommend_artifact_for_comp(
                 and not (role == "carry_ad" and is_pure_ap_carry)
             )
         )
+        emp_hit = uid in emp_champs
         sig_hit = uid in sig_champs
         matched_reps = [iid for iid in info["replaces"] if iid in sl["item_ids"]]
-        # Prefer replacing a core item that has NOT been built yet (and whose team utility isn't already covered).
+        # Prefer replacing a core item that has NOT been built yet.
         unbuilt_rep = next((iid for iid in matched_reps if iid not in held_set), None)
         rep_hit = unbuilt_rep or (matched_reps[0] if matched_reps else None)
         rep_unbuilt = bool(unbuilt_rep)
-        # If the already-built item is actually a golden synergy partner (e.g. LightshieldCrest + Gargoyle),
-        # wearing both together is a strong combo rather than an overlapping conflict!
         rep_is_synergy_combo = bool(rep_hit and not unbuilt_rep and rep_hit in synergy_partner_ids)
         rep_already_built = bool(matched_reps and not unbuilt_rep and held_set and not rep_is_synergy_combo)
 
         d = 0.0
-        if sig_hit:
-            d += 1.35 if is_primary else 0.70
+        if emp_hit:
+            d += 1.25 if is_primary else 0.75
+            if grade == "specialist":
+                # Empirical champion-specific spike (e.g. Rapid Firecannon on Mordekaiser)
+                d += 0.95 if is_primary else 0.55
             if rep_unbuilt:
-                d += 0.40
+                d += 0.35
+            elif rep_hit:
+                d += 0.15
+        elif sig_hit and role_match:
+            d += 0.85 if is_primary else 0.45
+            if rep_unbuilt:
+                d += 0.35
             elif rep_hit:
                 d += 0.15
         elif role_match and rep_unbuilt:
-            d += 0.90 if is_primary else 0.45
+            d += 0.70 if is_primary else 0.38
         elif role_match and rep_hit:
-            d += 0.55 if is_primary else 0.25
+            d += 0.42 if is_primary else 0.22
         elif role_match and is_primary:
             d += 0.25 if role == "flex" else 0.15
         else:
             d -= 0.45
 
-        if rep_already_built and not sig_hit:
+        if rep_already_built and not emp_hit:
             d -= 0.25
 
         if best_slot is None or d > best_delta:
@@ -695,15 +683,22 @@ def recommend_artifact_for_comp(
             best_rep = rep_hit
             best_rep_unbuilt = rep_unbuilt
             best_rep_already_built = rep_already_built
-            best_sig = sig_hit
+            best_sig = sig_hit and role_match
+            best_emp = emp_hit
 
     if best_slot is None:
         return base_out
 
     if synergy_note and best_delta > 0:
-        best_delta += 0.30
-    if conflict_penalty > 0 and not (best_sig and artifact_id == "DA_Artifact_BlightingJewel"):
+        best_delta += 0.28
+    if conflict_penalty > 0 and not ((best_emp or best_sig) and artifact_id == "DA_Artifact_BlightingJewel"):
         best_delta -= conflict_penalty
+
+    # Strength Gate: prevent weak or non-matching specialist artifacts from inflating past strong fitting choices.
+    if grade == "weak":
+        best_delta = min(best_delta, 0.45)
+    elif grade == "specialist" and not best_emp:
+        best_delta = min(best_delta, 0.25)
 
     if not conflict_note and best_rep_already_built:
         rep_nm_b = catalog.name(best_rep) if (best_rep and catalog) else ""
@@ -722,11 +717,28 @@ def recommend_artifact_for_comp(
     else:
         rep_txt = ""
 
-    if best_sig and best_slot["role"] in ("主C", "主坦"):
+    is_primary_slot = best_slot["role"] in ("主C", "主坦")
+    if grade == "weak":
+        if best_delta >= 0.20:
+            fit_tag, fit_tone = "偏弱过渡", "warn"
+            reason = f"可给 {holder_txt}{rep_txt}，但版本数据偏弱（均名 {info['avg']:.2f}），优先选更强神器"
+        else:
+            fit_tag, fit_tone = "偏弱不契合", "warn"
+            reason = f"版本数据偏弱（均名 {info['avg']:.2f}）且与当前核心不契合"
+    elif grade == "specialist":
+        if best_emp:
+            fit_tag, fit_tone = "特化适配", "gold" if is_primary_slot else "good"
+            reason = f"实证 Top-10 特化适配 {holder_txt}{rep_txt} · {info['tag']}"
+        else:
+            emp_str = "、".join(u["unit_name"] for u in (info.get("empirical_units") or [])[:2])
+            fit_tag, fit_tone = "非特化核", "warn"
+            reason = f"全场均名 {info['avg']:.2f} 偏弱，仅实证适配【{emp_str or '特定近战'}】"
+    elif (best_emp or (best_sig and grade == "commit")) and is_primary_slot:
         fit_tag, fit_tone = "绝配神器", "gold"
-        reason = f"极配 {holder_txt}{rep_txt} · {info['tag']}"
+        emp_mark = "（实证Top-10）" if best_emp else ""
+        reason = f"极配 {holder_txt}{rep_txt}{emp_mark} · {info['tag']}"
     elif best_delta >= 0.65:
-        fit_tag, fit_tone = "适配阵容", "good"
+        fit_tag, fit_tone = ("强力补强" if grade in ("commit", "strong") else "适配阵容"), "good"
         reason = f"推荐给 {holder_txt}{rep_txt} · {info['tag']}"
     elif best_delta >= 0.15:
         fit_tag, fit_tone = "可用过渡", None
@@ -742,7 +754,7 @@ def recommend_artifact_for_comp(
         advice_parts.append(f"⚠️ {conflict_note}")
     advice_line = "  |  ".join(advice_parts) if advice_parts else None
 
-    is_mismatch = best_delta < 0.15 and not (best_sig and best_slot["role"] in ("主C", "主坦"))
+    is_mismatch = best_delta < 0.15 and not (best_emp or (best_sig and grade == "commit" and is_primary_slot))
     return {
         **base_out,
         "fit_delta": round(best_delta, 2),
@@ -753,6 +765,7 @@ def recommend_artifact_for_comp(
         "holder_role": None if is_mismatch else best_slot["role"],
         "replaces_id": None if is_mismatch else best_rep,
         "replaces_name": None if is_mismatch else rep_name,
+        "empirical_match": best_emp,
         "synergy_note": synergy_note,
         "conflict_note": conflict_note,
         "advice_line": advice_line,
@@ -796,23 +809,51 @@ def compare_artifact_choices(
             })
             continue
         ev = recommend_artifact_for_comp(catalog, aid, comp_details, stats_table=table, held_items=held_items)
-        meta_score = max(0.0, (4.75 - ev["avg"]) * 3.0) + table.get(aid, {}).get("base_score", 2.0) * 0.4
-        total_score = round(meta_score + ev["fit_delta"], 3)
-        pivot_comps = [] if comp_details else _best_comps_for_artifact(catalog, aid, table.get(aid, {}), source=source, limit=2)
+        t_row = table.get(aid) or {}
+        p_score = float(ev.get("power_score", t_row.get("power_score", 0.5)))
+        grade = ev.get("power_grade", "situational")
+        grade_lbl = ev.get("grade_label", "补位T2")
         if comp_details:
+            # Locked comp: prioritize 主C/主坦/副C slot compatibility while keeping dual-source power baseline.
+            # Strongly penalize truly mismatched / off-role artifacts (e.g. AP EternalPact on pure-AD Draven)
+            # so an unusable item never outscores a usable tank/carry artifact.
+            if ev.get("fit_tag") == "与阵偏离":
+                total_score = round(1.60 * p_score + ev["fit_delta"] * 1.45 - 0.65, 3)
+            else:
+                total_score = round(3.20 * p_score + ev["fit_delta"] * 1.35, 3)
+            pivot_comps = []
             summary = ev["reason"]
-        elif pivot_comps:
-            comp_str = " / ".join(c["name"] for c in pivot_comps)
-            summary = f"天胡直通：{comp_str}"
         else:
-            champ_str = "、".join(catalog.name(u) for u in ev["champions"][:3])
-            summary = f"强配：{champ_str}" if champ_str else ev["tag"]
-        reasons = [ev["reason"]]
+            # Unlocked: lead with dual-source meta power & only suggest commit pivots for T0/commit artifacts.
+            total_score = round(4.20 * p_score + ev["fit_delta"], 3)
+            pivot_comps = _best_comps_for_artifact(catalog, aid, t_row, source=source, limit=2)
+            if grade == "commit":
+                ev["fit_tag"], ev["fit_tone"] = grade_lbl, "gold"
+                if pivot_comps:
+                    comp_str = " / ".join(c["name"] for c in pivot_comps)
+                    summary = f"定阵直通：{comp_str}（均名 {ev['avg']:.2f}）"
+                else:
+                    summary = ev.get("verdict_unlocked") or ev["reason"]
+            elif grade == "strong":
+                ev["fit_tag"], ev["fit_tone"] = grade_lbl, "good"
+                ref_str = (" · 顺手配 " + "/".join(c["name"] for c in pivot_comps[:2])) if pivot_comps else ""
+                summary = f"顺手强装（均名 {ev['avg']:.2f}），打工/补强好用，不必强定阵{ref_str}"
+            elif grade == "specialist":
+                ev["fit_tag"], ev["fit_tone"] = grade_lbl, "warn"
+                summary = ev.get("verdict_unlocked") or ev["reason"]
+            elif grade == "weak":
+                ev["fit_tag"], ev["fit_tone"] = grade_lbl, "warn"
+                summary = ev.get("verdict_unlocked") or ev["reason"]
+                pivot_comps = []
+            else:
+                ev["fit_tag"], ev["fit_tone"] = grade_lbl, None
+                summary = ev.get("verdict_unlocked") or ev["reason"]
+        reasons = [summary]
         if ev.get("synergy_note"):
             reasons.append("✨ 装备配合：" + ev["synergy_note"])
         if ev.get("conflict_note"):
             reasons.append("⚠️ 冲突提醒：" + ev["conflict_note"])
-        if ev["tip"] and ev["tip"] != ev["reason"]:
+        if ev["tip"] and ev["tip"] != summary:
             reasons.append("思路：" + ev["tip"])
         ranked.append({
             "slot": slot_idx,
@@ -849,28 +890,62 @@ def _evaluate_standard_or_radiant_option(
     strict_rules: dict,
     meta_usage: dict[str, int],
     has_lotus: bool = False,
+    rad_table: dict | None = None,
+    craft_table: dict | None = None,
 ) -> dict:
-    """Score one Radiant (5-choice) or Completed Item Anvil (4-choice) option."""
+    """Score one Radiant (5-choice) or Completed Item Anvil (4-choice) option using dual-source real data."""
     base_id = base_item_id(item_id)
     name = catalog.name(item_id) if catalog else item_id
     base_name = catalog.name(base_id) if catalog else base_id
     held_set = set(held_items)
     recipes = (catalog.pack.get("recipes") or {}) if catalog else {}
 
-    rad_meta = _RADIANT_TIER_META.get(item_id)
-    if is_radiant and rad_meta:
-        tier, avg, tip = rad_meta
-    else:
-        usage = int(meta_usage.get(base_id, 0))
-        if usage >= 10:
-            tier, avg = "S", 4.15
-        elif usage >= 5:
-            tier, avg = "A", 4.30
-        else:
-            tier, avg = "B", 4.45
-        tip = f"当前版本热门通用成装（{usage}套主流阵使用）" if usage >= 3 else "偏向特定阵容的功能/补位成装"
+    rad_tbl = rad_table if rad_table is not None else radiant_stats_table(catalog)
+    cr_tbl = craft_table if craft_table is not None else craftable_stats_table(catalog)
+    in_comp_delta_info = comp_item_delta(catalog, comp_details, base_id) if comp_details else None
+    shrunk_delta = float(in_comp_delta_info["shrunk_delta"]) if in_comp_delta_info else 0.0
+    delta_adj = max(-0.45, min(0.55, -shrunk_delta * 2.5)) if in_comp_delta_info else 0.0
+    delta_note = (
+        f"（本阵实测均名 {in_comp_delta_info['avg']:.2f}，Δ{in_comp_delta_info['delta']:+.2f}）"
+        if (in_comp_delta_info and abs(in_comp_delta_info["delta"]) >= 0.06)
+        else ""
+    )
 
-    base_score = max(0.0, (4.75 - avg) * 3.0) + ({"S": 1.0, "A": 0.55, "B": 0.2}.get(tier, 0.2))
+    if is_radiant:
+        rad_row = rad_tbl.get(item_id)
+        if rad_row:
+            tier = rad_row["tier"]
+            avg = rad_row["avg"]
+            tip = rad_row["tip"]
+            p_score = float(rad_row["power_score"])
+        else:
+            cr_row = cr_tbl.get(base_id)
+            tier = cr_row["tier"] if cr_row else "A"
+            avg = {"S": 3.98, "A": 4.10, "B": 4.22}.get(tier, 4.15)
+            p_score = float(cr_row["power_score"]) if cr_row else 0.55
+            tip = f"光明强化装（基础版 {tier} 级）"
+        base_score = 3.80 * p_score
+        sub_quality = 1.0 if tier == "S" else (0.82 if tier == "A" else (0.58 if tier == "B" else 0.35))
+    else:
+        cr_row = cr_tbl.get(base_id)
+        if cr_row:
+            tier = cr_row["tier"]
+            p_score = float(cr_row["power_score"])
+            sub_quality = float(cr_row["sub_quality"])
+            tip = cr_row["tip"]
+        else:
+            usage = int(meta_usage.get(base_id, 0))
+            if usage >= 10:
+                tier, p_score, sub_quality = "S", 0.90, 0.95
+            elif usage >= 5:
+                tier, p_score, sub_quality = "A", 0.68, 0.72
+            else:
+                tier, p_score, sub_quality = "B", 0.38, 0.45
+            tip = f"当前版本成装（{usage}套主流阵使用）" if usage >= 3 else "偏向特定阵容的功能/补位成装"
+        # Display indicative tier placement proxy (avoiding raw survivorship-biased global avg on standard items)
+        avg = round(float(in_comp_delta_info["avg"]), 2) if in_comp_delta_info else {"S": 4.05, "A": 4.22, "B": 4.42, "C": 4.55}.get(tier, 4.30)
+        base_score = 2.60 * p_score + delta_adj
+
     fit_delta = 0.0
     fit_tag, fit_tone = None, None
     advice_line = None
@@ -920,29 +995,39 @@ def _evaluate_standard_or_radiant_option(
             holder_txt = f"{sl['role']} {sl['unit_name']}"
             if mkind == "exact" and not already:
                 is_primary = sl["role"] in ("主C", "主坦")
-                fit_delta = 1.9 if sl["role"] == "主C" else (1.55 if sl["role"] == "主坦" else 0.95)
-                fit_tag = ("极配光明" if is_radiant else "核心缺口") if is_primary else "副核补强"
-                fit_tone = "gold" if is_primary else "good"
-                rec_parts = recipes.get(base_id) or []
-                saved = f"（省{catalog.name(rec_parts[0])}+{catalog.name(rec_parts[1])}）" if len(rec_parts) == 2 and catalog else ""
-                summary = (
-                    f"直补 {holder_txt} 未做神装的光明升级版{saved}"
-                    if is_radiant else f"直补 {holder_txt} 未做核心装{saved}"
-                )
+                if is_radiant and tier == "C":
+                    fit_delta = 0.85 if is_primary else 0.45
+                    fit_tag, fit_tone = "弱光明核心", "warn"
+                    summary = f"虽为 {holder_txt} 核心光明版，但该光明均名 {avg:.2f} 偏弱，可优先看 S/A 光明"
+                else:
+                    fit_delta = 1.85 if sl["role"] == "主C" else (1.50 if sl["role"] == "主坦" else 0.95)
+                    fit_tag = ("极配光明" if is_radiant else "核心缺口") if is_primary else "副核补强"
+                    fit_tone = "gold" if is_primary else "good"
+                    rec_parts = recipes.get(base_id) or []
+                    saved = f"（省{catalog.name(rec_parts[0])}+{catalog.name(rec_parts[1])}）" if len(rec_parts) == 2 and catalog else ""
+                    summary = (
+                        f"直补 {holder_txt} 未做神装的光明升级版{saved}"
+                        if is_radiant else f"直补 {holder_txt} 未做核心装{saved}{delta_note}"
+                    )
             elif mkind == "sub":
                 t_nm = catalog.name(target_iid) if catalog else target_iid
-                fit_delta = 0.95 if sl["role"] in ("主C", "主坦") else 0.55
-                fit_tag = "适配光明" if is_radiant else "可用平替"
-                fit_tone = "good"
-                summary = f"可顶替 {holder_txt} 未做【{t_nm}】" + ("的光明上位" if is_radiant else "（同定位平替）")
+                raw_sub = 1.05 if sl["role"] in ("主C", "主坦") else 0.60
+                fit_delta = round(raw_sub * sub_quality, 2)
+                if tier in ("B", "C") and not is_radiant:
+                    fit_tag, fit_tone = f"偏弱平替({tier}级)", "warn"
+                    summary = f"仅作 {holder_txt}【{t_nm}】降档平替（【{base_name}】为版本 {tier} 级，非刚需慎拿）"
+                else:
+                    fit_tag = "适配光明" if is_radiant else "优质平替"
+                    fit_tone = "good"
+                    summary = f"可顶替 {holder_txt} 未做【{t_nm}】" + ("的光明上位" if is_radiant else f"（{tier}级平替{delta_note}）")
             else:
                 fit_delta = -0.35 if is_radiant else -0.55
                 fit_tag, fit_tone = "已有重复", "warn"
                 summary = f"【{base_name}】已做出，重复拿收益下降，仅缺装备时转给副核"
                 advice_line = f"⚠️ 已有【{base_name}】，优先拿未做完的核心缺口"
         else:
-            fit_delta = -0.25 if not is_radiant else 0.0
-            fit_tag = "泛用补强" if (is_radiant and tier == "S") else "非核心装"
+            fit_delta = -0.25 if not is_radiant else (0.10 if tier == "S" else -0.15)
+            fit_tag = "T0泛用光明" if (is_radiant and tier == "S") else ("弱势光明" if (is_radiant and tier == "C") else "非核心装")
             fit_tone = "good" if (is_radiant and tier == "S") else "warn"
             summary = f"非当前阵容核心装 · {tip}" if is_radiant else f"非目标核心装（{tip}）"
 
@@ -960,6 +1045,12 @@ def _evaluate_standard_or_radiant_option(
             advice_line = f"⚠️ 已有【{ov_nm}】提供{ov_lbl}，功能重叠"
         elif is_radiant and tier == "S":
             fit_tag, fit_tone = "T0光明", "gold"
+        elif is_radiant and tier == "C":
+            fit_tag, fit_tone = "偏弱光明", "warn"
+        elif not is_radiant and tier == "S":
+            fit_tag, fit_tone = "S级成装", "gold"
+        elif not is_radiant and tier in ("B", "C"):
+            fit_tag, fit_tone = f"偏弱({tier}级)", "warn"
 
     reasons.append(summary)
     if advice_line:
@@ -1104,10 +1195,12 @@ def compare_armory_choices(
     scan: dict | None = None,
     owned_augments: list[str] | None = None,
 ) -> dict:
-    """Unified recommender for all 4 armory modals: artifact, radiant, completed, component."""
+    """Unified recommender for all 5 armory modals: artifact, radiant, completed, component, emblem."""
     kind = str(armory_kind or "artifact")
     if kind == "artifact":
         return compare_artifact_choices(catalog, choice_ids, target_comp, source=source, scan=scan)
+    if kind == "emblem":
+        return compare_emblem_choices(catalog, choice_ids, target_comp, source=source, scan=scan)
 
     comp_details = _resolve_target_comp_details(catalog, target_comp, source=source)
     held_items = _collect_held_base_items(scan)
@@ -1135,6 +1228,8 @@ def compare_armory_choices(
                     bi = base_item_id(iid)
                     meta_usage[bi] = meta_usage.get(bi, 0) + 1
 
+    rad_tbl = radiant_stats_table(catalog)
+    cr_tbl = craftable_stats_table(catalog)
     is_rad = (kind == "radiant")
     ranked = []
     for slot_idx, iid in enumerate(choice_ids[:5]):
@@ -1148,6 +1243,8 @@ def compare_armory_choices(
             strict_rules=_STRICT_SLOT_RULES,
             meta_usage=meta_usage,
             has_lotus=has_lotus,
+            rad_table=rad_tbl,
+            craft_table=cr_tbl,
         )
         row["slot"] = slot_idx
         ranked.append(row)
@@ -1164,22 +1261,24 @@ def compare_armory_choices(
 
 
 def best_artifacts_for_comp(catalog, comp_details: dict, *, limit: int = 6) -> list[dict]:
-    """Return the highest-value artifacts for a given comp (for the S19 Tools Artifact Lookup)."""
+    """Return the highest-value artifacts for a given comp (filtering out weak T3 traps)."""
     if not catalog or not comp_details:
         return []
     table = artifact_stats_table(catalog)
     scored = []
     for aid, info in table.items():
+        if info.get("power_grade") == "weak":
+            continue
         ev = recommend_artifact_for_comp(catalog, aid, comp_details, stats_table=table)
         if ev["fit_delta"] >= 0.45:
-            meta_score = max(0.0, (4.75 - info["avg"]) * 2.5)
-            scored.append({**ev, "total_score": round(ev["fit_delta"] * 1.4 + meta_score, 3)})
+            p_score = float(info.get("power_score", 0.5))
+            scored.append({**ev, "total_score": round(ev["fit_delta"] * 1.35 + p_score * 3.20, 3)})
     scored.sort(key=lambda r: (-r["total_score"], r["avg"]))
     return scored[:limit]
 
 
 def artifact_comp_bonus(catalog, held_artifacts: list[str], comp_details: dict, *, stats_table: dict | None = None) -> tuple[float, list[str]]:
-    """Compute board-direction fit bonus & concise reasons for held artifacts."""
+    """Compute strength-gated board-direction fit bonus & concise reasons for held artifacts."""
     if not held_artifacts or not comp_details:
         return 0.0, []
     table = stats_table if stats_table is not None else artifact_stats_table(catalog)
@@ -1189,10 +1288,19 @@ def artifact_comp_bonus(catalog, held_artifacts: list[str], comp_details: dict, 
         if not is_artifact_item(aid):
             continue
         ev = recommend_artifact_for_comp(catalog, aid, comp_details, stats_table=table)
+        grade = ev.get("power_grade", "situational")
+        if grade == "weak":
+            # Never warp comp direction around statistically weak artifacts (e.g. Fishbones, Forbidden Idol).
+            continue
+        if grade == "specialist":
+            if ev.get("empirical_match"):
+                total_bonus += 0.11
+                reasons.append(f"已持特化神器【{ev['name']}】· {ev['reason']}")
+            continue
         if ev["fit_tone"] == "gold":
-            total_bonus += 0.16
+            total_bonus += 0.16 if grade == "commit" else 0.10
             reasons.append(f"已持有绝配神器【{ev['name']}】· {ev['reason']}")
         elif ev["fit_tone"] == "good":
-            total_bonus += 0.09
+            total_bonus += 0.09 if grade == "commit" else 0.06
             reasons.append(f"已持有适配神器【{ev['name']}】· {ev['reason']}")
     return min(0.24, round(total_bonus, 3)), reasons[:2]

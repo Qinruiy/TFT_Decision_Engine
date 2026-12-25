@@ -17,6 +17,7 @@ from PIL import Image
 
 from .artifacts import is_artifact_item, is_component_item, is_radiant_item
 from .data import assets_directory
+from .item_intelligence import is_emblem_item
 from .visual_attributes import item_directory
 
 
@@ -232,6 +233,7 @@ class ArtifactAnvilRecognizer:
             "radiant": ([], []),
             "completed": ([], []),
             "component": ([], []),
+            "emblem": ([], []),
         }
         for iid, ent in (self.catalog.entities.get("items") or {}).items():
             kind = None
@@ -241,6 +243,8 @@ class ArtifactAnvilRecognizer:
                 kind = "radiant"
             elif is_component_item(iid):
                 kind = "component"
+            elif is_emblem_item(iid, self.catalog) and ("19" in iid or iid in recipes):
+                kind = "emblem"
             elif iid in recipes and "Emblem" not in iid and "Tactician" not in iid:
                 kind = "completed"
             if not kind:
@@ -346,7 +350,7 @@ class ArtifactAnvilRecognizer:
         med_gold_br = float(np.median([g[1] for g in gold_stats])) if gold_stats else 0.0
         has_radiant_gold = (med_gold_ring >= 0.10 and med_gold_br >= 0.20)
 
-        cand_kinds = ("artifact", "component", "radiant" if has_radiant_gold else "completed")
+        cand_kinds = ("artifact", "component", "emblem", "radiant" if has_radiant_gold else "completed")
         evals: dict[str, tuple[list[dict], list[str], int, float, float]] = {}
         for kind in cand_kinds:
             if kind not in self._banks:

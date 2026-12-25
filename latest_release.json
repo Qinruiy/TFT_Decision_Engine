@@ -1,24 +1,24 @@
 {
-  "version": "1.3.1",
-  "tag": "v1.3.1",
-  "name": "云顶决策助手 TDE v1.3.1",
-  "published_at": "2026-12-24",
-  "size": 152168264,
-  "sha256": "a31ed64278b8e8461c678c86ec668f1763dc16b8a54346dc006500eadd56a865",
-  "release_url": "https://github.com/Nekodake/TFT_Decision_Engine/releases/tag/v1.3.1",
+  "version": "1.3.6",
+  "tag": "v1.3.6",
+  "name": "云顶决策助手 TDE v1.3.6",
+  "published_at": "2026-12-25",
+  "size": 152234384,
+  "sha256": "d37a180505621f244349d34e592aa017be75d6004e0d90610f722748762917c7",
+  "release_url": "https://github.com/Nekodake/TFT_Decision_Engine/releases/tag/v1.3.6",
   "pan_url": "https://pan.quark.cn/s/8d86a67bdae8",
   "baidu_url": "https://pan.baidu.com/s/1nqMjLTz_LY3QXIp616a5_g?pwd=NDRS",
   "download_urls": [
-    "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.3.1/TDE_Win64_Portable.zip"
+    "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.3.6/TDE_Win64_Portable.zip"
   ],
   "patch": {
     "filename": "TDE_Patch.zip",
     "runtime_hash": "f6e472ed31d59067",
-    "size": 8963521,
-    "sha256": "429906852bf10770f0b8812070052b2f427652b2abb8f533e5a1d3e4976e3507",
+    "size": 9029978,
+    "sha256": "f546a5ec1a8435d88b77cfbd77aff5efae022ee05acf8d0c8d243a1d06a3cb5d",
     "download_urls": [
-      "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.3.1/TDE_Patch.zip"
+      "https://github.com/Nekodake/TFT_Decision_Engine/releases/download/v1.3.6/TDE_Patch.zip"
     ]
   },
-  "notes": "1. 海克斯决策大脑专项精修：彻底修复「英勇福袋++ / 团队建设 / 贸易中心 / 顶尖构筑」等复制器与立刻免费D牌海克斯在 4-2 及残血时被误当慢热纯经济扣分的问题。\n2. 修复「盗宗逆徒（禁止升3星）」反向归类为赌狗的问题：赌狗阵强制警示勿拿，速8/速9运营强力推荐。\n3. 残血锁血（HP<=35）新增「诅咒冠冕」等双倍扣血高风险海克斯降权警示；修复「杖/剑/带之工匠」随机成装区分主副C、实时扣减场上已穿戴成装、修正「版税」冠冕战力属性及补全「100%的风头归我」战斗标签。\n（v1.2.7 / v1.3.0 用户可直接享受 ~8.5 MB 极速增量补丁秒级升级！）"
+  "notes": "1. 彻底过滤海克斯「皮纳塔」假人 3 条不可合成腰带，不再误报振奋/狂徒/薄暮可立刻合。\n2. 优化锁定主卡「🔒 需解锁」排序与等级门控：8 级优先显示锤石/弗拉基米尔等当回合可解核心，不被 9 级史密奇插队。\n3. 新增 10 级满人口决战专属节奏提示，并强化 8/9 级先搜二星再拉人口提醒。"
 }

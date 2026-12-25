@@ -1040,6 +1040,11 @@ def test_windows_enumeration_passes_64bit_handle_through_callback(monkeypatch):
             buf.value = "TFT"
             return 4
 
+        def GetClassNameW(self, hwnd, buf, length):
+            assert hwnd.value == big
+            buf.value = "RiotWindowClass"
+            return len(buf.value)
+
         def GetClientRect(self, hwnd, ptr):
             assert hwnd.value == big
             ptr._obj.right, ptr._obj.bottom = 1920, 1080

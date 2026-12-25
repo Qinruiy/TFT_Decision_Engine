@@ -1869,6 +1869,336 @@ class MatchAuditRegressionTests(unittest.TestCase):
         self.assertIn("combat", _analyze_augment(self.catalog, "DA_19_HundredPercentChanceOfSlay")["tags"])
         self.assertTrue(_analyze_augment(self.catalog, "DA_Royalties")["is_team_size"])
 
+    def test_v133_skydive_audit_fixes_lock_shop_augments_carousel_hp_and_popup(self):
+        from tft_assistant.academy import augment_rating
+        from tft_assistant.board_directions import BoardScanStabilizer
+        from tft_assistant.board_scanner import _reconcile_augment_round_tiers
+        from tft_assistant.comp_library import CompLibrary
+        from tft_assistant.overlay_model import build_overlay_payload, craftable_and_carousel
+
+        # 1) MetaTFT fallback in augment_rating + raw tierList fallback for all 361 rated augments
+        r_duet2 = augment_rating(self.catalog, "DA_DangerousDuetII", "4-2")
+        self.assertEqual(r_duet2.get("tier"), "B")
+        self.assertEqual(r_duet2.get("provider"), "MetaTFT")
+        r_bronze = augment_rating(self.catalog, "DA_BronzeForLifeII", "4-2")
+        self.assertEqual(r_bronze.get("tier"), "S")
+        cmp42 = compare_augments(
+            self.catalog,
+            ["DA_ItsMeBaby", "DA_ThatsThatEspresso", "DA_DangerousDuetII"],
+            stage="4-2",
+            owned_augments=["DA_Replication", "DA_CelestialBlessingIII"],
+        )
+        self.assertTrue(cmp42["fully_rated"])
+        self.assertFalse(cmp42["action"].startswith("已评级选项中"))
+
+        # 2) Roman-numeral sibling tier reconciliation fixes DA_DangerousDuetIII -> DA_DangerousDuetII in Gold 4-2 round
+        raw_ch = {
+            1: {"slot": 1, "raw": "是我，宝贝！", "confidence": 0.99, "id": "DA_ItsMeBaby", "name": "是我，宝贝！"},
+            2: {"slot": 2, "raw": "浓缩咖啡", "confidence": 0.99, "id": "DA_ThatsThatEspresso", "name": "浓缩咖啡"},
+            3: {"slot": 3, "raw": "奇异二重奏III", "confidence": 0.91, "id": "DA_DangerousDuetIII", "name": "奇异二重奏 III"},
+        }
+        _reconcile_augment_round_tiers(raw_ch, self.catalog)
+        self.assertEqual(raw_ch[3]["id"], "DA_DangerousDuetII")
+
+        # 3) Stage 4-1 carousel_components backfills to 3 unique components even when Carry+Tank deficit has only 1
+        jax_comp = next(c for c in self.catalog.pack["comps"] if str(c.get("id")) == "431005")
+        lib = CompLibrary(self.catalog, "metatft")
+        jax_det = lib.details(str(jax_comp["id"]))
+        scan41 = {
+            "stage": "4-1", "level": 6, "gold": 50, "hp": 88,
+            "traits": [
+                {"id": "DA_Bodyguard19", "name": "护卫", "count": 4, "active": True},
+                {"id": "DA_Heartsteel19", "name": "心之钢", "count": 1, "active": True},
+                {"id": "DA_Soloist19", "name": "独立音乐人", "count": 1, "active": True},
+            ],
+            "equipped_items": [
+                "DA_TitansResolve", "DA_TitansResolve", "DA_SpearOfShojin",
+                "DA_HextechGunblade", "DA_Deathblade", "DA_DragonsClaw",
+            ],
+            "inventory_items": [
+                "DA_Component_RecurveBow", "DA_Component_NeedlesslyLargeRod",
+                "DA_Component_GiantsBelt", "DA_Component_TearOfTheGoddess",
+            ],
+            "inventory_components": {
+                "DA_Component_RecurveBow": 1, "DA_Component_NeedlesslyLargeRod": 1,
+                "DA_Component_GiantsBelt": 1, "DA_Component_TearOfTheGoddess": 1,
+            },
+            "shop_units": ["DA_Kayn19", "DA_Seraphine19_Indie", "DA_Elise19", "DA_Kayn19", "DA_KSante19"],
+            "recap_units": [],
+        }
+        gh41 = craftable_and_carousel(scan41, jax_det, self.catalog)
+        self.assertEqual(len(gh41["carousel_components"]), 3)
+        self.assertEqual(len({c["id"] for c in gh41["carousel_components"]}), 3)
+
+        # 4) Stage 2+ unlocked mode still generates shop_highlight_slots for #1 recommended comp
+        scan32 = dict(scan41, stage="3-2", unit_stars={"DA_Jax19": 2, "DA_Nasus19": 2})
+        pl32 = build_overlay_payload(scan32, self.catalog, source="metatft", goal="placement", target_comp=None)
+        self.assertEqual(pl32["mode"], "comps")
+        self.assertTrue(len(pl32.get("shop_highlight_slots") or []) >= 1)
+
+        # 5) BoardScanStabilizer filters single-frame >25 HP OCR glitch (69 -> 30 -> 69) but accepts real 2-frame drop
+        stab = BoardScanStabilizer()
+        s1 = stab.stabilize({"stage": "5-4", "hp": 69, "traits": []}, now_ts=10.0)
+        self.assertEqual(s1["hp"], 69)
+        s_glitch = stab.stabilize({"stage": "5-5", "hp": 30, "traits": []}, now_ts=15.0)
+        self.assertEqual(s_glitch["hp"], 69)
+        s_recover = stab.stabilize({"stage": "5-5", "hp": 69, "traits": []}, now_ts=20.0)
+        self.assertEqual(s_recover["hp"], 69)
+        s_real1 = stab.stabilize({"stage": "5-6", "hp": 34, "traits": []}, now_ts=25.0)
+        self.assertEqual(s_real1["hp"], 69)
+        s_real2 = stab.stabilize({"stage": "5-6", "hp": 34, "traits": []}, now_ts=30.0)
+        self.assertEqual(s_real2["hp"], 34)
+
+        # 6) Offscreen Qt check: Top-3 card has one-click '锁' button & open non-pinned DetailPopup live-syncs
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QPushButton
+        from tft_assistant.qt_ui.overlay import QtAdviceOverlay
+        app = QApplication.instance() or QApplication([])
+        locked_ids = []
+        ov = QtAdviceOverlay(
+            on_close=lambda: None,
+            on_lock_comp=lambda cid: locked_ids.append(cid),
+            on_exclude_comp=lambda cid: None,
+        )
+        try:
+            ov.update_structured(pl32, True, catalog=self.catalog)
+            app.processEvents()
+            btn_texts = [b.text() for b in ov.findChildren(QPushButton)]
+            self.assertIn("锁", btn_texts)
+            self.assertIn("避", btn_texts)
+            # Simulate open non-pinned DetailPopup during a background payload update
+            det0 = pl32["items"][0]["detail"]
+            ov._active_detail = det0
+            ov.detail_popup.show_for(None, ov, det0, self.catalog, pinned=False)
+            self.assertTrue(ov.detail_popup.visible)
+            pl32_updated = dict(pl32, signature=("updated-sig",), hud_badge="TDE 3-3")
+            ov.update_structured(pl32_updated, True, catalog=self.catalog)
+            app.processEvents()
+            self.assertTrue(ov.detail_popup.visible)
+        finally:
+            ov.close_overlay()
+
+    def test_v133_worn_component_craftable_and_post_craft_recognition(self):
+        from tft_assistant.board_directions import BoardScanStabilizer, recommend_directions
+        from tft_assistant.comp_library import CompLibrary
+        from tft_assistant.overlay_model import craftable_and_carousel, flexible_item_slams
+
+        jax_comp = next(c for c in self.catalog.pack["comps"] if str(c.get("id")) == "431005")
+        lib = CompLibrary(self.catalog, "metatft")
+        jax_det = lib.details(str(jax_comp["id"]))
+
+        # 1) Champion wears 1 loose Recurve Bow + bench gets 1 Chain Vest -> immediately detects craftable Titan's Resolve!
+        scan_worn = {
+            "stage": "2-5", "level": 5, "gold": 20, "hp": 96,
+            "traits": [{"id": "DA_Bodyguard19", "name": "护卫", "count": 2, "active": True}],
+            "equipped_items": ["DA_Component_RecurveBow"],
+            "bench_equipped_items": [],
+            "inventory_items": ["DA_Component_ChainVest"],
+            "inventory_components": {"DA_Component_ChainVest": 1},
+            "shop_units": [], "recap_units": [],
+        }
+        gh = craftable_and_carousel(scan_worn, jax_det, self.catalog)
+        craft_ids = {c["id"]: c for c in gh["craftable_now"]}
+        self.assertIn("DA_TitansResolve", craft_ids)
+        self.assertTrue(craft_ids["DA_TitansResolve"]["uses_worn"])
+        self.assertIn("含棋子散件", craft_ids["DA_TitansResolve"]["recipe"])
+        slams = flexible_item_slams(scan_worn, self.catalog, source="metatft", goal="win")
+        self.assertTrue(any(s["id"] == "DA_TitansResolve" for s in slams))
+        # Direction ranking also counts worn+bench craftable item
+        rec = recommend_directions(scan_worn, self.catalog, source="metatft", goal="win", limit=5)
+        self.assertTrue(any(c["id"] == str(jax_comp["id"]) for c in rec["candidates"]))
+
+        # 2) Two loose components worn on units with EMPTY bench must NOT claim immediately craftable!
+        scan_two_worn = dict(
+            scan_worn,
+            equipped_items=["DA_Component_RecurveBow", "DA_Component_ChainVest"],
+            inventory_items=[],
+            inventory_components={},
+        )
+        gh2 = craftable_and_carousel(scan_two_worn, jax_det, self.catalog)
+        self.assertNotIn("DA_TitansResolve", {c["id"] for c in gh2["craftable_now"]})
+        self.assertEqual(flexible_item_slams(scan_two_worn, self.catalog, source="metatft", goal="win"), [])
+
+        # 3) After dragging Chain Vest onto the Bow-holder to craft Titan's Resolve, stabilizer credits Titan's
+        #    and does NOT resurrect the consumed loose Bow from the prior frame!
+        stab = BoardScanStabilizer()
+        stab.stabilize(scan_worn, now_ts=10.0)
+        scan_after = dict(
+            scan_worn,
+            equipped_items=["DA_TitansResolve"],
+            inventory_items=[],
+            inventory_components={},
+        )
+        out_after = stab.stabilize(scan_after, now_ts=15.0)
+        self.assertIn("DA_TitansResolve", out_after["equipped_items"])
+        self.assertNotIn("DA_Component_RecurveBow", out_after["equipped_items"])
+        gh_after = craftable_and_carousel(out_after, jax_det, self.catalog)
+        self.assertIn("DA_TitansResolve", gh_after["held_finished_counts"])
+
+        # 4) Active-match two-step confirmation on overlay Reset button prevents accidental mid-game wipes
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from tft_assistant.qt_ui.overlay import QtAdviceOverlay
+        app = QApplication.instance() or QApplication([])
+        reset_hits = []
+        ov = QtAdviceOverlay(on_close=lambda: None, on_reset_initial=lambda: reset_hits.append(1))
+        try:
+            ov._last_payload = {"mode": "locked", "has_target": True}
+            ov.reset_btn.click()
+            self.assertEqual(len(reset_hits), 0)
+            self.assertEqual(ov.reset_btn.text(), "确认重置?")
+            ov.reset_btn.click()
+            self.assertEqual(len(reset_hits), 1)
+            self.assertEqual(ov.reset_btn.text(), "重置")
+        finally:
+            ov.close_overlay()
+
+        # 5) capture.is_likely_game_window rejects browser/IDE tabs titled with '云顶之弈'/'TFT' and prefers real TFT client
+        from tft_assistant.capture import Window, game_window_priority, is_likely_game_window
+        browser_bili = Window(101, "自制开源免费云顶之弈决策助手 - 哔哩哔哩 - Google Chrome", 2560, 1392, class_name="Chrome_WidgetWin_1")
+        ide_win = Window(102, "TFT_Decision_Engine - Antigravity", 2560, 1400, class_name="Chrome_WidgetWin_1")
+        real_tft = Window(103, "TFT", 2560, 1369, class_name="RiotWindowClass")
+        real_cn = Window(104, "云顶之弈", 2560, 1369, class_name="RiotWindowClass")
+        self.assertFalse(is_likely_game_window(browser_bili))
+        self.assertFalse(is_likely_game_window(ide_win))
+        self.assertTrue(is_likely_game_window(real_tft))
+        self.assertTrue(is_likely_game_window(real_cn))
+        ordered = sorted([browser_bili, ide_win, real_tft], key=game_window_priority)
+        self.assertEqual(ordered[0].handle, 103)
+
+    def test_match4_thiefs_gloves_decay_unlock_idle_and_secondary_craft(self):
+        from tft_assistant.board_directions import BoardScanStabilizer
+        from tft_assistant.comp_library import CompLibrary
+        from tft_assistant.overlay_model import build_overlay_payload, craftable_and_carousel
+
+        # 1) BoardScanStabilizer: Reforged item & phantom 2nd duplicate decay cleanly after 2 clean prep stages,
+        #    while combat VFX never evicts real equipped items!
+        stab = BoardScanStabilizer(equipped_ttl=180.0)
+        # Stage 4-1: Kraken's Fury + 2x Hand of Justice observed (one HOJ is a phantom duplicate)
+        s1 = stab.stabilize({
+            "stage": "4-1", "in_combat": False, "prep_confirmed": True,
+            "equipped_items": ["DA_KrakensFury", "DA_HandOfJustice", "DA_HandOfJustice"],
+            "inventory_items": [],
+        }, now_ts=10.0)
+        self.assertEqual(s1["equipped_items"].count("DA_KrakensFury"), 1)
+        self.assertEqual(s1["equipped_items"].count("DA_HandOfJustice"), 2)
+
+        # Stage 4-1 combat: VFX hides items -> stabilizer MUST preserve all items during combat!
+        s_combat = stab.stabilize({
+            "stage": "4-1", "in_combat": True,
+            "equipped_items": [], "inventory_items": [],
+        }, now_ts=20.0)
+        self.assertIn("DA_KrakensFury", s_combat["equipped_items"])
+        self.assertEqual(s_combat["equipped_items"].count("DA_HandOfJustice"), 2)
+
+        # Stage 4-2 clean prep (Kraken's was reforged into Protector's Vow; only 1 real HOJ exists):
+        # 1st unseen prep stage -> still tolerates 1-round occlusion
+        s2 = stab.stabilize({
+            "stage": "4-2", "in_combat": False, "prep_confirmed": True,
+            "equipped_items": ["DA_ProtectorsVow", "DA_HandOfJustice"],
+            "inventory_items": [],
+        }, now_ts=50.0)
+        self.assertIn("DA_ProtectorsVow", s2["equipped_items"])
+        self.assertIn("DA_KrakensFury", s2["equipped_items"])
+
+        # Stage 4-3 clean prep (2nd distinct prep stage without Kraken's or 2nd HOJ) -> evicted cleanly!
+        s3 = stab.stabilize({
+            "stage": "4-3", "in_combat": False, "prep_confirmed": True,
+            "equipped_items": ["DA_ProtectorsVow", "DA_HandOfJustice"],
+            "inventory_items": [],
+        }, now_ts=90.0)
+        self.assertIn("DA_ProtectorsVow", s3["equipped_items"])
+        self.assertNotIn("DA_KrakensFury", s3["equipped_items"])
+        self.assertEqual(s3["equipped_items"].count("DA_HandOfJustice"), 1)
+
+        # 2) Locked card surfaces actionable unlock_line for Evelynn (and auto-clears once unlocked),
+        #    idle_item_line for bench Thief's Gloves / Nashor's Tooth (ignoring Tactician's Crown & components),
+        #    and secondary carry (副C 伊芙琳) craftable BiS!
+        mt = CompLibrary(self.catalog, "metatft")
+        qiyana_comp = next((c for c in mt.entries() if "奇亚娜" in c.get("name", "") and "非主流" in c.get("name", "")), None)
+        self.assertIsNotNone(qiyana_comp)
+        cid = str(qiyana_comp["id"])
+        det = mt.details(cid)
+
+        scan_locked = {
+            "stage": "4-5", "level": 6, "gold": 50, "hp": 100,
+            "traits": [],
+            "equipped_items": ["DA_Deathblade", "DA_EdgeOfNight", "DA_HandOfJustice", "DA_GargoyleStoneplate", "DA_SpiritVisage", "DA_Evenshroud"],
+            "inventory_items": [
+                "DA_ThiefsGloves",
+                "DA_NashorsTooth",
+                "DA_TacticiansCrown",
+                "DA_Component_NeedlesslyLargeRod",
+                "DA_Component_SparringGloves",
+            ],
+            "inventory_components": {
+                "DA_Component_NeedlesslyLargeRod": 1,
+                "DA_Component_SparringGloves": 1,
+            },
+            "shop_units": [None] * 5,
+            "recap_units": [],
+            "unlocked_units": [],
+        }
+        payload = build_overlay_payload(scan_locked, self.catalog, target_comp=cid, library=mt)
+        self.assertEqual(payload["mode"], "locked")
+        # Unlock alert directly visible on main locked card before Evelynn is unlocked
+        self.assertIn("伊芙琳", payload.get("unlock_line") or "")
+        # Idle completed bench items surfaced (TG + Nashor's), while Tactician's Crown is excluded
+        idle_line = payload.get("idle_item_line") or ""
+        self.assertIn("窃贼手套", idle_line)
+        self.assertIn("0装", idle_line)
+        self.assertIn("纳什之牙", idle_line)
+        self.assertNotIn("冠冕", idle_line)
+        # Secondary carry Evelynn's Infinity Edge (Sword + Gloves) surfaced in craft_line
+        gh = craftable_and_carousel(scan_locked, det, self.catalog)
+        sec_crafts = [c for c in gh["craftable_now"] if c.get("role") == "副C"]
+        self.assertTrue(sec_crafts, f"Expected 副C craftable item, got {gh['craftable_now']}")
+        self.assertIn("给伊芙琳", payload.get("craft_line") or "")
+
+        # Once Evelynn is unlocked, unlock_line automatically disappears!
+        scan_unlocked = dict(scan_locked, unlocked_units=["DA_Evelynn19"])
+        payload_u = build_overlay_payload(scan_unlocked, self.catalog, target_comp=cid, library=mt)
+        self.assertNotIn("伊芙琳", payload_u.get("unlock_line") or "")
+
+    def test_match5_pinata_dummy_belts_unlock_priority_and_lv10_pacing(self):
+        from tft_assistant.comp_library import CompLibrary
+        from tft_assistant.overlay_model import build_overlay_payload, craftable_and_carousel, pacing_advice
+
+        mt = CompLibrary(self.catalog, "metatft")
+        thresh_comp = next((c for c in mt.entries() if "锤石" in c.get("name", "") and "古典乐" in c.get("name", "")), None)
+        self.assertIsNotNone(thresh_comp)
+        cid = str(thresh_comp["id"])
+        det = mt.details(cid)
+
+        # 1) Pinata's 3 non-craftable Giant's Belts on the training dummy must NEVER trigger craftable_now!
+        scan_pinata = {
+            "stage": "4-1", "level": 8, "gold": 37, "hp": 77,
+            "traits": [],
+            "equipped_items": ["DA_Component_GiantsBelt", "DA_Component_GiantsBelt", "DA_Component_GiantsBelt"],
+            "inventory_items": ["DA_Component_TearOfTheGoddess"],
+            "inventory_components": {"DA_Component_TearOfTheGoddess": 1},
+            "shop_units": [None] * 5, "recap_units": [], "unlocked_units": [],
+            "owned_augments": ["DA_Pinata"],
+        }
+        gh = craftable_and_carousel(scan_pinata, det, self.catalog, owned_augments=["DA_Pinata"])
+        self.assertEqual(gh["craftable_now"], [])
+
+        # 2) At Stage 4-1 Lv8 on Classical Thresh, unlock_line MUST prioritize Thresh (main tank, anytime)
+        #    and Vladimir (Lv8) rather than letting Lv9 Smeech crowd out Thresh!
+        payload = build_overlay_payload(
+            scan_pinata, self.catalog, target_comp=cid, library=mt, owned_augments=["DA_Pinata"],
+        )
+        ulk = payload.get("unlock_line") or ""
+        self.assertIn("锤石", ulk)
+        self.assertIn("弗拉基米尔", ulk)
+        self.assertNotIn("史密奇", ulk)
+
+        # 3) Level 10 pacing_advice must NEVER tell a Lv10 player to push to Level 10!
+        p10 = pacing_advice("5-7", 10, 73, "速8", "古典乐·锤石", hp=51)
+        self.assertIn("10级", p10)
+        self.assertIn("D 干", p10)
+        self.assertNotIn("冲 10", p10)
+
 
 if __name__ == "__main__":
     unittest.main()

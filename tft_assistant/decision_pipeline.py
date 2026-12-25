@@ -293,7 +293,8 @@ def sync_jev_match_memory(memory, catalog, scan, *, owned_augments=(), target_co
 
 
 def decide_scan_interval(*, confirming=False, active_aug_session=None,
-                         in_artifact_modal=False, empty_scan_streak=0, stage=""):
+                         in_artifact_modal=False, in_aug_burst=False,
+                         empty_scan_streak=0, stage=""):
     """Compute the auto-scan cadence for the main loop without touching UI state."""
     if confirming:
         return 1.0
@@ -301,7 +302,7 @@ def decide_scan_interval(*, confirming=False, active_aug_session=None,
         choices = active_aug_session.get("choices") or []
         has_blank_slot = any(not c for c in choices)
         return 0.75 if has_blank_slot else 1.2
-    if in_artifact_modal:
+    if in_artifact_modal or in_aug_burst:
         return 1.2
     if int(empty_scan_streak or 0) >= 3:
         return 6.5

@@ -76,7 +76,7 @@ jobs:
       - name: Run unit tests before packaging
         shell: pwsh
         run: |
-          python -m unittest tests.test_artifacts tests.test_early_and_unlocks tests.test_updater tests.test_match_audit_fixes -v
+          python -m unittest tests.test_item_intelligence tests.test_artifacts tests.test_early_and_unlocks tests.test_updater tests.test_match_audit_fixes -v
 
       - name: Build TDE.exe, smoke-test, pack zip and update latest_release.json
         shell: pwsh

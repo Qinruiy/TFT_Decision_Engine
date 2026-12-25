@@ -268,8 +268,31 @@ def augment_rating(catalog, identifier, stage=None):
     if data:
         tiers = data.get("augment_tiers", {})
         value = tiers.get(stage, {}).get(identifier) or tiers.get("All", {}).get(identifier)
-        return {**value, "stage": stage if identifier in tiers.get(stage, {}) else "All"} if value else {}
+        if value:
+            return {**value, "stage": stage if identifier in tiers.get(stage, {}) else "All"}
+        # Synthetic/custom catalogs without raw MetaTFT payload keep academy as the sole
+        # rating source; real synced catalogs may fall back to the full raw tier list.
+        if not catalog.pack.get("raw"):
+            return {}
     tier = catalog.pack.get("tiers", {}).get(identifier)
+    if not tier:
+        raw_index = catalog.pack.get("_raw_tier_index")
+        if raw_index is None:
+            raw_index = {}
+            raw_tl = (
+                ((catalog.pack.get("raw") or {}).get("tiers") or {})
+                .get("content", {}).get("content", {}).get("tierList", [])
+            )
+            for grp in raw_tl:
+                lbl = grp.get("label") if isinstance(grp, dict) else None
+                if not lbl:
+                    continue
+                for entry in (grp.get("content") or ()):
+                    eid = entry.get("id") if isinstance(entry, dict) else None
+                    if eid:
+                        raw_index[str(eid)] = lbl
+            catalog.pack["_raw_tier_index"] = raw_index
+        tier = raw_index.get(identifier)
     return {"tier": tier, "provider": "MetaTFT", "stage": None} if tier else {}
 
 

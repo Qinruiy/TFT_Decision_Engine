@@ -1,6 +1,7 @@
 """Unit tests for tft_assistant.updater and QtUpdateDialog."""
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
 import io
 import json
@@ -481,6 +482,67 @@ class UpdaterTests(unittest.TestCase):
                 with self.assertRaises(UpdateIntegrityError):
                     download_release_zip(info, root / "out.zip", min_bytes=10, patch_mode=True, race=False)
             self.assertEqual(calls, ["https://cdn.jsdelivr.net/gh/test/patch1.zip"])
+
+    def test_download_range_resume_recovers_truncated_stream(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_zip = root / "full.zip"
+            good_sha = _make_portable_zip(good_zip, exe_bytes=b"RESUME_OK_" * 4000)
+            good_bytes = good_zip.read_bytes()
+            split_at = len(good_bytes) // 2
+            req_count = {"n": 0}
+
+            class RangeHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def do_GET(self):
+                    req_count["n"] += 1
+                    rng = self.headers.get("Range")
+                    if rng and rng.startswith("bytes="):
+                        start = int(rng.split("=")[1].split("-")[0])
+                        chunk = good_bytes[start:]
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {start}-{len(good_bytes)-1}/{len(good_bytes)}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                        return
+                    # First un-ranged request intentionally truncates mid-stream!
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(good_bytes)))
+                    self.end_headers()
+                    self.wfile.write(good_bytes[:split_at])
+
+            srv = HTTPServer(("127.0.0.1", 0), RangeHandler)
+            port = srv.server_port
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                info = {
+                    "sha256": good_sha,
+                    "size": len(good_bytes),
+                    "download_urls": ["https://cdn.jsdelivr.net/gh/test/full.zip"],
+                }
+                dest = root / "resumed.zip"
+                import urllib.request as _urllib_request
+
+                def open_local(req, timeout=None):
+                    self.assertEqual(_url(req), "https://cdn.jsdelivr.net/gh/test/full.zip")
+                    local = _urllib_request.Request(
+                        f"http://127.0.0.1:{port}/full.zip",
+                        headers=dict(req.header_items()),
+                    )
+                    return _urllib_request.urlopen(local, timeout=timeout)
+
+                with patch("tft_assistant.updater._open_url", side_effect=open_local):
+                    res = download_release_zip(info, dest, min_bytes=64, race=False)
+                self.assertEqual(res["sha256"], good_sha)
+                self.assertGreaterEqual(req_count["n"], 2)
+                self.assertEqual(dest.read_bytes(), good_bytes)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
     def test_updater_script_applies_update_and_preserves_user_config(self):
         with tempfile.TemporaryDirectory() as td:

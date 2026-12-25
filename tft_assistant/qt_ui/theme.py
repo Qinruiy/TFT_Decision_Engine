@@ -432,7 +432,7 @@ def _set_extended_style(user, hwnd, value):
         return False
 
 
-def _set_display_affinity_hwnd(user, hwnd, affinity):
+def _set_display_affinity_hwnd(user, hwnd, affinity, *, widget=None):
     """Call SetWindowDisplayAffinity safely on layered (translucent) overlay windows.
 
     Windows rejects SetWindowDisplayAffinity with ERROR_NOT_ENOUGH_MEMORY (8) while
@@ -442,6 +442,7 @@ def _set_display_affinity_hwnd(user, hwnd, affinity):
     and verify the final affinity readback after the layered bit is restored.
     """
     try:
+        hwnd = int(getattr(hwnd, "value", hwnd))
         set_aff = user.SetWindowDisplayAffinity
         get_aff = user.GetWindowDisplayAffinity
     except Exception:
@@ -476,6 +477,10 @@ def _set_display_affinity_hwnd(user, hwnd, affinity):
                 final_ex = _get_extended_style(user, hwnd)
                 if final_ex is None or not (final_ex & _WS_EX_LAYERED):
                     restore_ok = False
+            if restore_ok and widget is not None:
+                # Rebuild the Qt alpha surface after layered mode comes back, matching the
+                # zero-flicker overlay contract without weakening the strict readback below.
+                _refresh_overlay_widget(widget)
     if not set_ok or not restore_ok:
         return False
     try:
@@ -493,6 +498,14 @@ def _set_display_affinity_hwnd(user, hwnd, affinity):
         return False
 
 
+def _set_overlay_affinity(widget, hwnd, allow_capture: bool) -> bool:
+    """Compatibility wrapper: return whether the overlay is now excluded from screen capture."""
+    user = _user32()
+    affinity = 0x00000000 if allow_capture else 0x00000011
+    ok = _set_display_affinity_hwnd(user, hwnd, affinity, widget=widget)
+    return bool(ok and not allow_capture)
+
+
 def apply_overlay_capture_visibility(widget, allow_capture: bool | None = None) -> bool:
     """Apply Win32 SetWindowDisplayAffinity and return True only when the system call succeeded."""
     if widget is None:
@@ -503,7 +516,7 @@ def apply_overlay_capture_visibility(widget, allow_capture: bool | None = None) 
         hwnd = int(widget.winId())
         user = _user32()
         affinity = 0x00000000 if allow else 0x00000011
-        ok = _set_display_affinity_hwnd(user, hwnd, affinity)
+        ok = _set_display_affinity_hwnd(user, hwnd, affinity, widget=widget)
     except Exception:
         ok = False
     excluded = (not allow) and ok
@@ -535,7 +548,7 @@ def configure_overlay_win32(widget):
             except Exception:
                 pass
         affinity = 0x00000000 if _OVERLAY_ALLOW_CAPTURE else 0x00000011
-        ok = _set_display_affinity_hwnd(user, hwnd, affinity)
+        ok = _set_display_affinity_hwnd(user, hwnd, affinity, widget=widget)
         excluded = (not _OVERLAY_ALLOW_CAPTURE) and ok
         return hwnd, excluded
     except Exception:

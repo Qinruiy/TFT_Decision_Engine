@@ -45,11 +45,17 @@ class ArtifactIntegrationTests(unittest.TestCase):
         self.assertTrue(bj["tip"])
 
     def test_layer1_held_artifact_credits_replaced_item_and_builds_banners(self):
-        # Locked Pentakill Mordekaiser (431001) holding DeathsDefiance -> recommends Mordekaiser & replaces Bloodthirster!
+        # Locked Pentakill Mordekaiser (431001) holding T0 TitanicHydra -> gold 绝配 & replaces Bloodthirster/Steraks!
         det = self.mt.details("431001")
+        ev_t0 = recommend_artifact_for_comp(self.catalog, "DA_Artifact_TitanicHydra", det)
+        self.assertEqual(ev_t0["holder_name"], "莫德凯撒")
+        self.assertEqual(ev_t0["fit_tone"], "gold")
+        self.assertIn(ev_t0["replaces_id"], ("DA_Bloodthirster", "DA_SteraksGage", "DA_TitansResolve"))
+
+        # Even if holding a weaker artifact like DeathsDefiance (4.34/C), once owned it still credits the replaced slot
         ev = recommend_artifact_for_comp(self.catalog, "DA_Artifact_DeathsDefiance", det)
         self.assertEqual(ev["holder_name"], "莫德凯撒")
-        self.assertEqual(ev["fit_tone"], "gold")
+        self.assertEqual(ev["fit_tone"], "warn")
         self.assertIn(ev["replaces_id"], ("DA_Bloodthirster", "DA_SteraksGage", "DA_HandOfJustice"))
 
         # Verify craftable_and_carousel deducts the replaced core item!

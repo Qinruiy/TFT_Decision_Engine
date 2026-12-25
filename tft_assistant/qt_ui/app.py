@@ -171,6 +171,8 @@ class QtApp(QMainWindow):
         self.state = GameState()
         self.decisions = []
         self.owned_augments = []
+        self._aug_round_burst_until = 0.0
+        self._aug_burst_stage = None
         self.unlocked_champions = set()
         self.gwen_salvage_encounter = False
         self.excluded_comps = set()
@@ -424,10 +426,10 @@ class QtApp(QMainWindow):
         self.opacity_button.clicked.connect(self.cycle_overlay_opacity)
         hl.addWidget(self.opacity_button)
 
-        s19_btn = QPushButton("史密奇/合奏")
+        s19_btn = QPushButton("S19工具箱")
         s19_btn.setProperty("variant", "gold")
-        s19_btn.setToolTip("史密奇 9 羁绊实时计算 / 琴女合奏适配速查 / 全 32 解锁条件表")
-        s19_btn.clicked.connect(lambda: self.show_s19_tools("smeech"))
+        s19_btn.setToolTip("史密奇 9 羁绊 / 琴女合奏 / 32 解锁表 / 神器·光明·成装双源榜 / 纹章转阵模拟器")
+        s19_btn.clicked.connect(lambda: self.show_s19_tools("artifacts"))
         hl.addWidget(s19_btn)
 
         self.pool_button = QPushButton("推荐池")
@@ -1077,6 +1079,7 @@ class QtApp(QMainWindow):
         self.quick_lookup_overlay.panel.render_list(keep_selection=True)
         self.update_overlay()
         self.set_status("已恢复全部被排除的同行阵容。")
+        debug.record("comp.excluded_updated", excluded=[])
 
     def _active_allowed_comps(self, source=None):
         src = source or (self.quick_lookup.source() if hasattr(self, "quick_lookup") else "metatft")
@@ -1797,9 +1800,16 @@ class QtApp(QMainWindow):
         self.window_picker.clear()
         for w in self.windows:
             self.window_picker.addItem(f"{w.title.strip()} · {w.width}×{w.height}")
-        candidates = [i for i, w in enumerate(self.windows)
-                      if w.standalone or "聯盟戰棋" in w.title or w.title.strip().casefold() == "tft" or "teamfight tactics" in w.title.lower() or "云顶之弈" in w.title]
-        self.window_picker.setCurrentIndex(candidates[0] if candidates else -1)
+        fg = capture.foreground_handle()
+        candidates = [
+            i for i, w in enumerate(self.windows)
+            if w.standalone or capture.is_likely_game_window(w)
+        ]
+        if candidates:
+            fg_hit = next((i for i in candidates if self.windows[i].handle == fg), None)
+            self.window_picker.setCurrentIndex(fg_hit if fg_hit is not None else candidates[0])
+        else:
+            self.window_picker.setCurrentIndex(-1)
 
     def resolve_capture_target(self, selected):
         available = [w for w in capture.windows() if not w.title.startswith(ASSISTANT_TITLES)]
@@ -2304,6 +2314,8 @@ class QtApp(QMainWindow):
                 self.owned_augments or self.unlocked_champions or self._pending_aug_pick or self._active_aug_session):
             stale_augs = list(self.owned_augments)
             self.owned_augments = []
+            self._aug_round_burst_until = 0.0
+            self._aug_burst_stage = None
             self.state.augments = []
             self.unlocked_champions.clear()
             self._last_auto_aug_round = None
@@ -2591,6 +2603,16 @@ class QtApp(QMainWindow):
             in_combat=bool(stabilized.get("in_combat")),
             non_combat_evidence=isinstance(stabilized.get("in_combat"), bool),
         )
+        # Fast augment burst probing when entering 2-1 / 3-2 / 4-2 so quick 5s picks are never missed by 5s polling.
+        _AUG_ROUND_EXPECTED = {"2-1": 1, "3-2": 2, "4-2": 3}
+        st_now_aug = str(stabilized.get("stage") or "")
+        exp_augs = _AUG_ROUND_EXPECTED.get(st_now_aug)
+        if exp_augs is not None and len(self.owned_augments) < exp_augs and self._active_aug_session is None:
+            if self._aug_burst_stage != st_now_aug:
+                self._aug_burst_stage = st_now_aug
+                self._aug_round_burst_until = time.monotonic() + 15.0
+        elif self._active_aug_session is not None or (exp_augs is not None and len(self.owned_augments) >= exp_augs):
+            self._aug_round_burst_until = 0.0
 
         self.last_augment_comparison = None
         self.quick_lookup.apply_board_scan(stabilized)
@@ -3070,13 +3092,15 @@ class QtApp(QMainWindow):
         dlg.exec()
 
     def _apply_update_and_quit(self, script_path):
-        from ..updater import launch_updater_script
+        from ..updater import is_frozen_portable, launch_updater_script
         debug.record("release.apply_update", script=str(script_path))
         launch_updater_script(script_path)
         self.close()
         app_inst = QApplication.instance()
         if app_inst is not None:
             QTimer.singleShot(120, app_inst.quit)
+        if is_frozen_portable() and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            QTimer.singleShot(450, lambda: os._exit(0))
 
     def diagnostic_context(self):
         return {
@@ -3404,7 +3428,11 @@ class QtApp(QMainWindow):
             self.overlay_prefs.get(k, True) for k in ("opener_pair", "opener_econ", "opener_holder", "opener_frontline")
         )
         want_highlight = bool(
-            (self.shop_highlight_enabled and (self.state.target_comp or (opener_on and stage.startswith("1-"))))
+            (self.shop_highlight_enabled and (
+                self.state.target_comp
+                or (opener_on and stage.startswith("1-"))
+                or (self.last_board_direction_top and stage and not stage.startswith("1-"))
+            ))
             or self.collab_shop_highlight
         )
         # Keep lightweight fingerprint-gated shop tracking alive throughout Stages 1-3 even before comp lock,
@@ -3662,7 +3690,16 @@ class QtApp(QMainWindow):
             win_obj = self.windows[idx] if 0 <= idx < len(self.windows) else None
             if win_obj is not None and not capture.is_alive(win_obj):
                 self._saw_lobby_gap = True
-            if idx < 0 or (win_obj is not None and not capture.is_alive(win_obj)):
+            need_refresh = bool(idx < 0 or (win_obj is not None and not capture.is_alive(win_obj)))
+            if not need_refresh and win_obj is not None and not capture.is_foreground(win_obj):
+                # If another real TFT game window is now in the foreground (or current selection was a non-game window),
+                # automatically reattach without forcing the player to open the main window dropdown.
+                fg = capture.foreground_handle()
+                if fg and fg != win_obj.handle:
+                    avail = [w for w in capture.windows() if not w.title.startswith(ASSISTANT_TITLES)]
+                    if any(w.handle == fg and capture.is_likely_game_window(w) for w in avail):
+                        need_refresh = True
+            if need_refresh:
                 self._last_window_refresh = clock
                 self.refresh_windows()
         cur_stage = str((self.last_board_scan or {}).get("stage") or "")
@@ -3685,19 +3722,21 @@ class QtApp(QMainWindow):
             and _pending_confirmation_choices(pending, now=clock)
         )
         confirming = bool(awaiting and age is not None and age < 10)
+        in_aug_burst = bool(clock < getattr(self, "_aug_round_burst_until", 0.0))
         scan_interval = decide_scan_interval(
             confirming=confirming, active_aug_session=self._active_aug_session,
-            in_artifact_modal=in_artifact_modal,
+            in_artifact_modal=in_artifact_modal, in_aug_burst=in_aug_burst,
             empty_scan_streak=self._empty_scan_streak, stage=cur_stage,
         )
         if (self.auto_board_scan and not self.board_scan_busy and not self.busy
                 and clock - self.last_auto_board_attempt >= scan_interval):
             # Yield briefly to active D-rolling so 5s scans never stall shop highlights,
-            # but NEVER yield during an armory/confirmation modal or starve full scans past 6s!
+            # but NEVER yield during an armory/confirmation modal or augment burst window or starve full scans past 6s!
             if (
                 not confirming
                 and self._active_aug_session is None
                 and not in_artifact_modal
+                and not in_aug_burst
                 and (clock - self._last_shop_activity_ts) < 2.0
                 and (clock - self.last_board_scan_time) < 6.0
             ):
@@ -3724,6 +3763,8 @@ class QtApp(QMainWindow):
         self.state = GameState(season=self.catalog.season, patch=self.catalog.patch,
                                catalog_snapshot=self.catalog.snapshot) if self.catalog else GameState()
         self.owned_augments = []
+        self._aug_round_burst_until = 0.0
+        self._aug_burst_stage = None
         self.unlocked_champions.clear()
         self.gwen_salvage_encounter = False
         self.excluded_comps.clear()

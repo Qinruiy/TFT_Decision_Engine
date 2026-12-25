@@ -314,6 +314,17 @@ def scan_unit_slots(image, icons):
                 detected_count = max(detected_count, count)
         # Always probe slot 0 directly even when arena brightness hides the dark bottom edge,
         # then follow confirmed slots sequentially across the 3 adjacent equipment positions.
+        def _accept_unit_match(m, *, strict_first: bool = False) -> bool:
+            if m.get("status") != "matched" or is_consumable(m.get("id")):
+                return False
+            sc = float(m.get("score") or 0.0)
+            mg = float(m.get("margin") or 0.0)
+            if strict_first:
+                # Without a confirmed dark item border, keep strict score gating so solid-blue arena floor
+                # tiles under unequipped units never false-match Tear of the Goddess.
+                return sc >= .82
+            return sc >= .80 or mg >= .16
+
         matches = []
         previous_matched = False
         for index in range(3):
@@ -322,9 +333,7 @@ def scan_unit_slots(image, icons):
             xx = start_x + index*step
             box = (xx, start_y, xx+size, start_y+size)
             match = icons.identify(image, normalized_box(box, image))
-            min_score = .82 if (detected_count == 0 and index == 0) else .80
-            previous_matched = (match.get("status") == "matched" and match.get("score", 0) >= min_score
-                                and not is_consumable(match["id"]))
+            previous_matched = _accept_unit_match(match, strict_first=(detected_count == 0 and index == 0))
             if previous_matched:
                 matches.append(match)
                 detected_count = max(detected_count, index+1)
@@ -335,8 +344,7 @@ def scan_unit_slots(image, icons):
             if any(abs(rect[0] - coord) < size*.5 for coord in confirmed_x):
                 continue
             match = icons.identify(image, normalized_box(rect, image))
-            if (match.get("status") == "matched" and match.get("score", 0) >= .80
-                    and not is_consumable(match["id"])):
+            if _accept_unit_match(match, strict_first=False):
                 matches.append(match)
         # Re-check local template peaks against the entire catalog and its
         # distinct-family margin before accepting any additional equipment.
@@ -357,6 +365,17 @@ def scan_unit_slots(image, icons):
             if not any(abs(match["bbox"][0]-old["bbox"][0])*width/1000 < size*.5 for old in equipment):
                 equipment.append(match)
         equipment.sort(key=lambda item: item["bbox"][0])
+        # A champion wearing Thief's Gloves cannot hold any other permanent items;
+        # its remaining 2 slots are temporary 1-round random rolls and must not pollute
+        # match-level equipped tracking or craft/carousel calculations.
+        tg_entries = [item for item in equipment if str(item.get("id") or "").endswith("ThiefsGloves")]
+        if tg_entries:
+            equipment = tg_entries[:1]
+        # In TFT, a real champion can never wear >= 2 uncombined loose components simultaneously
+        # (any 2 loose components on a champion immediately merge into a completed item).
+        # Multiple loose components on one bar belong to non-craftable dummies (e.g. Pinata's 3 Belts).
+        if sum(1 for item in equipment if "Component_" in str(item.get("id") or "")) >= 2:
+            equipment = [item for item in equipment if "Component_" not in str(item.get("id") or "")]
         body = (max(0, x-round(height*.035)), max(0, y-round(height*.035)),
                 min(width, x+max(w, round(height*.064))+round(height*.035)), min(round(height*.82), y+round(height*.13)))
         output.append({"slot": len(output), "location": "bench" if y > height*.66 else "board", "bbox": normalized_box(body, image),

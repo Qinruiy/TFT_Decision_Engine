@@ -61,7 +61,7 @@ PRESERVED_DATA_DIRS = ("config", "logs", "recaps")
 CHUNK_SIZE = 64 * 1024
 DEFAULT_MIN_ZIP_BYTES = 10 * 1024 * 1024  # 10 MB guard against HTML error pages for full portable zip
 DEFAULT_MIN_PATCH_BYTES = 512 * 1024      # 512 KB guard for incremental patch zip
-DEFAULT_MIN_SPEED_BPS = 150 * 1024        # 150 KB/s low-speed failover threshold when backup mirrors remain
+DEFAULT_MIN_SPEED_BPS = 60 * 1024         # 60 KB/s low-speed failover threshold when backup mirrors remain
 RUNTIME_BINARY_EXTS = frozenset({".dll", ".pyd", ".onnx", ".so"})
 
 
@@ -348,12 +348,20 @@ def fetch_latest_release_info(
         or not (isinstance(gh_patch, dict) and gh_patch.get("runtime_hash"))
     )
     if need_manifest and manifest_urls:
+        best_man = None
         for murl in manifest_urls:
             mraw = _http_get_json(murl, timeout=min(timeout, 3.5))
-            if mraw:
-                man_info = _parse_manifest_payload(mraw)
-                if man_info:
-                    break
+            if not mraw:
+                continue
+            cand = _parse_manifest_payload(mraw)
+            if not cand:
+                continue
+            if best_man is None or is_newer_version(cand["tag"], best_man["tag"]):
+                best_man = cand
+            # Stop as soon as a manifest matches or exceeds GitHub API's latest tag (avoid stopping on stale CDN cache!).
+            if gh_info is None or not is_newer_version(gh_info["tag"], cand["tag"]):
+                break
+        man_info = best_man
 
     chosen = None
     if gh_info and man_info:
@@ -607,14 +615,15 @@ def download_release_zip(
     *,
     progress_cb=None,
     cancel_event=None,
-    timeout: float = 18.0,
+    timeout: float = 20.0,
     min_bytes: int = DEFAULT_MIN_ZIP_BYTES,
     patch_mode: bool = False,
     race: bool = True,
     min_speed_bps: float = DEFAULT_MIN_SPEED_BPS,
-    slow_check_after: float = 6.0,
+    slow_check_after: float = 10.0,
+    max_resume_retries: int = 3,
 ) -> dict:
-    """Download & verify portable or patch zip with concurrent node racing & low-speed auto-failover."""
+    """Download & verify portable or patch zip with concurrent node racing, HTTP Range resume & low-speed failover."""
     raw_sha = str(info.get("sha256") or "").strip().lower()
     if not _SHA256_RE.fullmatch(raw_sha):
         raise UpdateIntegrityError("缺少或格式无效的 SHA-256 摘要，已中止下载")
@@ -643,43 +652,93 @@ def download_release_zip(
         try:
             if not _trusted_https_url(url):
                 raise UntrustedSourceError(f"拒绝不受信任的下载来源：{url}")
-            req = urllib.request.Request(url, headers={"User-Agent": f"TDE/{APP_VERSION}"})
-            with _open_url(req, timeout=timeout) as resp:
-                hdr_len = resp.headers.get("Content-Length")
-                total = int(hdr_len) if (hdr_len and hdr_len.isdigit()) else expected_size
-                hasher = hashlib.sha256()
-                downloaded = 0
-                t0 = time.monotonic()
-                last_emit = 0.0
+            hasher = hashlib.sha256()
+            downloaded = 0
+            total = expected_size
+            t0 = time.monotonic()
+            last_emit = 0.0
+            resume_tries = 0
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
 
-                with part_path.open("wb") as out:
-                    while True:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise UpdateCancelledError("已取消下载")
-                        chunk = resp.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        hasher.update(chunk)
-                        downloaded += len(chunk)
-                        now_t = time.monotonic()
-                        elapsed = max(0.05, now_t - t0)
-                        avg_spd = downloaded / elapsed
-                        # Low-speed failover: abandon sluggish mirrors (<150 KB/s after 6s) when backup nodes remain.
-                        if (
-                            has_fallback
-                            and min_speed_bps > 0
-                            and elapsed >= slow_check_after
-                            and avg_spd < min_speed_bps
-                            and (not total or downloaded < total * 0.75)
-                        ):
-                            kb_s = avg_spd / 1024.0
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise UpdateCancelledError("已取消下载")
+                headers = {"User-Agent": f"TDE/{APP_VERSION}"}
+                if downloaded > 0:
+                    headers["Range"] = f"bytes={downloaded}-"
+                req = urllib.request.Request(url, headers=headers)
+                try:
+                    with _open_url(req, timeout=timeout) as resp:
+                        status = int(getattr(resp, "status", 200) or 200)
+                        ctype = str(resp.headers.get("Content-Type") or "").lower()
+                        if "text/html" in ctype:
+                            raise UpdateNetworkError("节点返回了网页而非压缩包")
+                        hdr_len = resp.headers.get("Content-Length")
+                        if downloaded > 0 and status == 206:
+                            mode = "ab"
+                            if hdr_len and hdr_len.isdigit():
+                                total = downloaded + int(hdr_len)
+                        else:
+                            # Fresh start (either initial request or mirror ignored Range header)
+                            mode = "wb"
+                            downloaded = 0
+                            hasher = hashlib.sha256()
+                            if hdr_len and hdr_len.isdigit():
+                                total = int(hdr_len)
+
+                        with part_path.open(mode) as out:
+                            while True:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise UpdateCancelledError("已取消下载")
+                                chunk = resp.read(CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                hasher.update(chunk)
+                                downloaded += len(chunk)
+                                now_t = time.monotonic()
+                                elapsed = max(0.05, now_t - t0)
+                                avg_spd = downloaded / elapsed
+                                # Low-speed failover: abandon sluggish mirrors only when backup nodes remain.
+                                if (
+                                    has_fallback
+                                    and min_speed_bps > 0
+                                    and elapsed >= slow_check_after
+                                    and avg_spd < min_speed_bps
+                                    and (not total or downloaded < total * 0.75)
+                                ):
+                                    kb_s = avg_spd / 1024.0
+                                    if progress_cb:
+                                        progress_cb(0, expected_size, 0.0, f"{label} 较慢（{kb_s:.0f} KB/s），自动切换下一个节点...")
+                                    raise UpdateNetworkError(f"下载过慢（{kb_s:.0f} KB/s）")
+                                if progress_cb and (now_t - last_emit >= 0.12 or (total and downloaded >= total)):
+                                    progress_cb(downloaded, total, avg_spd, f"正在从 {label} 下载...")
+                                    last_emit = now_t
+
+                    # Check if proxy closed stream prematurely before full Content-Length -> resume via Range!
+                    if total > 0 and downloaded < total:
+                        if resume_tries < max_resume_retries and downloaded > 0:
+                            resume_tries += 1
                             if progress_cb:
-                                progress_cb(0, expected_size, 0.0, f"{label} 较慢（{kb_s:.0f} KB/s），自动切换下一个节点...")
-                            raise UpdateNetworkError(f"下载过慢（{kb_s:.0f} KB/s）")
-                        if progress_cb and (now_t - last_emit >= 0.12 or (total and downloaded >= total)):
-                            progress_cb(downloaded, total, avg_spd, f"正在从 {label} 下载...")
-                            last_emit = now_t
+                                progress_cb(downloaded, total, 0.0, f"{label} 中断，正在断点续传（第 {resume_tries} 次）...")
+                            time.sleep(0.5)
+                            continue
+                        raise UpdateNetworkError(f"下载未完整（{downloaded}/{total} 字节）")
+                    break
+                except (UpdateCancelledError, UpdateIntegrityError):
+                    raise
+                except Exception as stream_exc:
+                    if downloaded > 0 and resume_tries < max_resume_retries and not isinstance(stream_exc, UpdateNetworkError):
+                        resume_tries += 1
+                        if progress_cb:
+                            progress_cb(downloaded, total, 0.0, f"{label} 连接波动，断点续传中（第 {resume_tries} 次）...")
+                        time.sleep(0.6)
+                        continue
+                    raise stream_exc
 
             if downloaded < min_bytes:
                 raise UpdateIntegrityError(f"下载体积过小（{downloaded} 字节），疑似无效响应")
@@ -748,8 +807,8 @@ def _check_dir_writable(target_dir: Path) -> None:
         ) from exc
 
 
-def _ps_single_quote(value: str) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+def _cmd_escape(value: str) -> str:
+    return str(value).replace("%", "%%")
 
 
 def stage_and_build_updater_script(
@@ -762,7 +821,7 @@ def stage_and_build_updater_script(
     patch_mode: bool = False,
     expected_sha256: str | None = None,
 ) -> dict:
-    """Safely extract full or incremental patch zip to staging and generate a UTF-8 PowerShell self-update script."""
+    """Safely extract full or incremental patch zip to staging and generate an AV-friendly native UTF-8 .cmd updater."""
     install_dir = Path(install_dir).resolve()
     expected_sha = _clean_sha256(expected_sha256)
     if not expected_sha:
@@ -787,122 +846,119 @@ def stage_and_build_updater_script(
         raise UpdateError("解压后未找到 TDE.exe，已中止更新")
 
     wait_pid = int(pid if pid is not None else os.getpid())
-    script_path = base_tmp / f"apply_update_{run_id}.ps1"
-    log_path = install_dir / "data" / "logs" / "updater.log"
-    preserved_arr = ", ".join(_ps_single_quote(d) for d in PRESERVED_DATA_DIRS)
+    script_path = base_tmp / f"apply_update_{run_id}.cmd"
+    log_dir = install_dir / "data" / "logs"
+    log_path = log_dir / "updater.log"
+    preserved_xd = " ".join(f'"{d}"' for d in PRESERVED_DATA_DIRS)
+    mode_lbl = "patch" if patch_mode else "full"
+
+    if patch_mode:
+        internal_block = (
+            'if exist "%SRC%\\_internal\\tft_assistant\\assets" (\r\n'
+            '  robocopy "%SRC%\\_internal\\tft_assistant\\assets" "%DST%\\_internal\\tft_assistant\\assets" /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n'
+            '  if errorlevel 8 (\r\n'
+            '    echo ERROR: Failed to mirror assets >> "%LOGFILE%"\r\n'
+            '    set "EXIT_CODE=1"\r\n'
+            '    goto cleanup\r\n'
+            '  )\r\n'
+            '  echo Patched _internal\\tft_assistant\\assets OK >> "%LOGFILE%"\r\n'
+            ')\r\n'
+        )
+    else:
+        internal_block = (
+            'if exist "%SRC%\\_internal" (\r\n'
+            '  robocopy "%SRC%\\_internal" "%DST%\\_internal" /MIR /R:15 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n'
+            '  if errorlevel 8 (\r\n'
+            '    echo ERROR: Failed to sync _internal >> "%LOGFILE%"\r\n'
+            '    set "EXIT_CODE=1"\r\n'
+            '    goto cleanup\r\n'
+            '  )\r\n'
+            '  echo Replaced _internal OK >> "%LOGFILE%"\r\n'
+            ')\r\n'
+        )
+
     launch_block = (
-        'Log "Relaunching TDE.exe"\r\n'
-        'Start-Process -FilePath (Join-Path $Dst "TDE.exe") -WorkingDirectory $Dst\r\n'
+        'echo Relaunching TDE.exe >> "%LOGFILE%"\r\n'
+        'start "" /D "%DST%" "%DST%\\TDE.exe"\r\n'
         if launch_exe
         else ""
     )
 
-    if patch_mode:
-        internal_block = (
-            "    # 1. Incremental patch: update ONLY _internal\\tft_assistant\\assets (preserve 145 MB runtime intact!)\r\n"
-            "    $SrcAssets = Join-Path $Src '_internal\\tft_assistant\\assets'\r\n"
-            "    $DstAssets = Join-Path $Dst '_internal\\tft_assistant\\assets'\r\n"
-            "    if (Test-Path $SrcAssets) {\r\n"
-            "        if (Test-Path $DstAssets) { Remove-Item -LiteralPath $DstAssets -Recurse -Force }\r\n"
-            "        $DstParent = Split-Path -Parent $DstAssets\r\n"
-            "        if (-not (Test-Path $DstParent)) { New-Item -ItemType Directory -Path $DstParent -Force | Out-Null }\r\n"
-            "        Copy-Item -LiteralPath $SrcAssets -Destination $DstAssets -Recurse -Force\r\n"
-            "        Log 'Patched _internal\\tft_assistant\\assets OK'\r\n"
-            "    }\r\n"
-        )
-    else:
-        internal_block = (
-            "    # 1. Replace _internal safely via atomic rename-aside + copy (never nests _internal\\_internal)\r\n"
-            "    $SrcInt = Join-Path $Src '_internal'\r\n"
-            "    $DstInt = Join-Path $Dst '_internal'\r\n"
-            "    $OldInt = Join-Path $Dst (\"_internal.old_\" + $RunId)\r\n"
-            "    if (Test-Path $SrcInt) {\r\n"
-            "        if (Test-Path $DstInt) {\r\n"
-            "            $moved = $false\r\n"
-            "            for ($r = 0; $r -lt 12; $r++) {\r\n"
-            "                try { Move-Item -LiteralPath $DstInt -Destination $OldInt -Force; $moved = $true; break }\r\n"
-            "                catch { Start-Sleep -Milliseconds 400 }\r\n"
-            "            }\r\n"
-            "            if (-not $moved) {\r\n"
-            "                for ($r = 0; $r -lt 8; $r++) {\r\n"
-            "                    try { Remove-Item -LiteralPath $DstInt -Recurse -Force; break }\r\n"
-            "                    catch { Start-Sleep -Milliseconds 400 }\r\n"
-            "                }\r\n"
-            "            }\r\n"
-            "        }\r\n"
-            "        Copy-Item -LiteralPath $SrcInt -Destination $DstInt -Recurse -Force\r\n"
-            "        if (Test-Path $OldInt) { Remove-Item -LiteralPath $OldInt -Recurse -Force -ErrorAction SilentlyContinue }\r\n"
-            "        Log 'Replaced _internal OK'\r\n"
-            "    }\r\n"
-        )
-
-    mode_lbl = "patch" if patch_mode else "full"
+    # Native UTF-8 (no-BOM) .cmd batch script: avoids PowerShell -ExecutionPolicy Bypass AV false positives
+    # on Chinese Windows PCs (360/Huorong/Defender) while handling Chinese paths cleanly via chcp 65001.
     script_body = (
-        "$ErrorActionPreference = 'Stop'\r\n"
-        f"$Src = {_ps_single_quote(str(payload_dir))}\r\n"
-        f"$Dst = {_ps_single_quote(str(install_dir))}\r\n"
-        f"$Stage = {_ps_single_quote(str(staging_dir))}\r\n"
-        f"$ZipFile = {_ps_single_quote(str(zip_path))}\r\n"
-        f"$LogFile = {_ps_single_quote(str(log_path))}\r\n"
-        f"$RunId = {_ps_single_quote(run_id)}\r\n"
-        f"$WaitPid = {wait_pid}\r\n"
-        f"$Preserved = @({preserved_arr})\r\n"
-        "function Log($msg) {\r\n"
-        "    try {\r\n"
-        "        $dir = Split-Path -Parent $LogFile\r\n"
-        "        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }\r\n"
-        "        Add-Content -LiteralPath $LogFile -Value ((Get-Date -Format 's') + ' ' + $msg) -Encoding UTF8\r\n"
-        "    } catch {}\r\n"
-        "}\r\n"
-        "try {\r\n"
-        f"    Log \"Updater started mode={mode_lbl} wait_pid=$WaitPid dst=$Dst\"\r\n"
-        "    for ($i = 0; $i -lt 50; $i++) {\r\n"
-        "        if (-not (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)) { break }\r\n"
-        "        Start-Sleep -Milliseconds 300\r\n"
-        "    }\r\n"
-        "    Start-Sleep -Milliseconds 350\r\n"
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "setlocal EnableExtensions\r\n"
+        f'set "SRC={_cmd_escape(str(payload_dir))}"\r\n'
+        f'set "DST={_cmd_escape(str(install_dir))}"\r\n'
+        f'set "STAGE={_cmd_escape(str(staging_dir))}"\r\n'
+        f'set "ZIPFILE={_cmd_escape(str(zip_path))}"\r\n'
+        f'set "LOGDIR={_cmd_escape(str(log_dir))}"\r\n'
+        f'set "LOGFILE={_cmd_escape(str(log_path))}"\r\n'
+        f'set "RUNID={run_id}"\r\n'
+        f'set "WAITPID={wait_pid}"\r\n'
+        'set "EXIT_CODE=0"\r\n'
+        'if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1\r\n'
+        f'echo %DATE% %TIME% Updater started mode={mode_lbl} wait_pid=%WAITPID% dst=%DST% >> "%LOGFILE%"\r\n'
+        "\r\n"
+        ":wait_loop\r\n"
+        "set /a WAIT_COUNT=0\r\n"
+        ":wait_step\r\n"
+        'tasklist /FI "PID eq %WAITPID%" /NH 2>nul | findstr /R /C:" %WAITPID% " >nul\r\n'
+        "if errorlevel 1 goto wait_done\r\n"
+        "set /a WAIT_COUNT+=1\r\n"
+        "if %WAIT_COUNT% GEQ 45 goto wait_done\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        "goto wait_step\r\n"
+        ":wait_done\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        "\r\n"
         f"{internal_block}"
-        "    # 2. Merge data directory while strictly preserving user config/logs/recaps\r\n"
-        "    $SrcData = Join-Path $Src 'data'\r\n"
-        "    $DstData = Join-Path $Dst 'data'\r\n"
-        "    if (Test-Path $SrcData) {\r\n"
-        "        if (-not (Test-Path $DstData)) { New-Item -ItemType Directory -Path $DstData -Force | Out-Null }\r\n"
-        "        Get-ChildItem -LiteralPath $SrcData -Force | ForEach-Object {\r\n"
-        "            if ($Preserved -contains $_.Name) { return }\r\n"
-        "            $target = Join-Path $DstData $_.Name\r\n"
-        "            if ($_.PSIsContainer) {\r\n"
-        "                if (Test-Path $target) { Remove-Item -LiteralPath $target -Recurse -Force }\r\n"
-        "                Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force\r\n"
-        "            } else {\r\n"
-        "                Copy-Item -LiteralPath $_.FullName -Destination $target -Force\r\n"
-        "            }\r\n"
-        "        }\r\n"
-        "        Log 'Merged data OK'\r\n"
-        "    }\r\n"
-        "    # 3. Replace TDE.exe and top-level docs with retry\r\n"
-        "    foreach ($fname in @('TDE.exe', 'README.md', 'USER_GUIDE.md', 'LICENSE')) {\r\n"
-        "        $sf = Join-Path $Src $fname\r\n"
-        "        if (Test-Path $sf) {\r\n"
-        "            $df = Join-Path $Dst $fname\r\n"
-        "            for ($r = 0; $r -lt 12; $r++) {\r\n"
-        "                try { Copy-Item -LiteralPath $sf -Destination $df -Force; break }\r\n"
-        "                catch { Start-Sleep -Milliseconds 400 }\r\n"
-        "            }\r\n"
-        "        }\r\n"
-        "    }\r\n"
-        "    Log 'Replaced TDE.exe OK'\r\n"
-        f"    {launch_block}"
-        "} catch {\r\n"
-        "    Log ('ERROR: ' + $_.Exception.Message)\r\n"
-        "    throw\r\n"
-        "} finally {\r\n"
-        "    Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue\r\n"
-        "    Remove-Item -LiteralPath $ZipFile -Force -ErrorAction SilentlyContinue\r\n"
-        "    Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
-        "}\r\n"
+        "\r\n"
+        'if exist "%SRC%\\data" (\r\n'
+        f'  robocopy "%SRC%\\data" "%DST%\\data" /E /XD {preserved_xd} /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS >nul\r\n'
+        '  if errorlevel 8 (\r\n'
+        '    echo ERROR: Failed to merge data >> "%LOGFILE%"\r\n'
+        '    set "EXIT_CODE=1"\r\n'
+        '    goto cleanup\r\n'
+        '  )\r\n'
+        '  echo Merged data OK >> "%LOGFILE%"\r\n'
+        ')\r\n'
+        "\r\n"
+        "set /a EXE_TRY=0\r\n"
+        ":copy_exe\r\n"
+        'copy /y "%SRC%\\TDE.exe" "%DST%\\TDE.exe" >nul 2>&1\r\n'
+        "if not errorlevel 1 goto exe_ok\r\n"
+        'if exist "%DST%\\TDE.exe" move /y "%DST%\\TDE.exe" "%DST%\\TDE.exe.old_%RUNID%" >nul 2>&1\r\n'
+        'copy /y "%SRC%\\TDE.exe" "%DST%\\TDE.exe" >nul 2>&1\r\n'
+        "if not errorlevel 1 goto exe_ok\r\n"
+        "set /a EXE_TRY+=1\r\n"
+        "if %EXE_TRY% GEQ 20 (\r\n"
+        '  echo ERROR: Failed to replace TDE.exe after 20 retries >> "%LOGFILE%"\r\n'
+        '  set "EXIT_CODE=1"\r\n'
+        "  goto cleanup\r\n"
+        ")\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        "goto copy_exe\r\n"
+        ":exe_ok\r\n"
+        'if exist "%DST%\\TDE.exe.old_%RUNID%" del /f /q "%DST%\\TDE.exe.old_%RUNID%" >nul 2>&1\r\n'
+        'for %%F in (README.md USER_GUIDE.md LICENSE) do (\r\n'
+        '  if exist "%SRC%\\%%F" copy /y "%SRC%\\%%F" "%DST%\\%%F" >nul 2>&1\r\n'
+        ")\r\n"
+        'echo Replaced TDE.exe OK >> "%LOGFILE%"\r\n'
+        f"{launch_block}"
+        "\r\n"
+        ":cleanup\r\n"
+        'if exist "%STAGE%" rmdir /s /q "%STAGE%" >nul 2>&1\r\n'
+        'if exist "%ZIPFILE%" del /f /q "%ZIPFILE%" >nul 2>&1\r\n'
+        'set "SELF=%~f0"\r\n'
+        'endlocal & set "EC=%EXIT_CODE%" & set "SELF_DEL=%SELF%"\r\n'
+        'if exist "%SELF_DEL%" start "" /b cmd /c "ping -n 2 127.0.0.1 >nul & del /f /q ""%SELF_DEL%"" >nul 2>&1"\r\n'
+        "exit /b %EC%\r\n"
     )
-    # UTF-8 with BOM ensures Windows PowerShell 5.1 reads Chinese paths without garbling!
-    script_path.write_text(script_body, encoding="utf-8-sig")
+    # UTF-8 WITHOUT BOM so cmd.exe parses @echo off + chcp 65001 cleanly with Chinese paths!
+    script_path.write_text(script_body, encoding="utf-8")
     return {
         "script_path": script_path,
         "payload_dir": payload_dir,
@@ -912,17 +968,17 @@ def stage_and_build_updater_script(
 
 
 def launch_updater_script(script_path: Path) -> subprocess.Popen:
-    """Spawn the generated Windows PowerShell update script detached from the current process.
+    """Spawn the generated Windows update script detached from the current process.
 
-    IMPORTANT: On Windows 11, combining DETACHED_PROCESS with CREATE_NO_WINDOW causes
-    powershell.exe to exit immediately (rc=0) without executing -File. Use ONLY
-    CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW with DEVNULL stdio handles.
+    Uses native cmd.exe for .cmd batch updaters (avoids PowerShell ExecutionPolicy Bypass
+    antivirus false positives on Chinese Windows PCs) and falls back to powershell.exe for .ps1.
     """
     flags = 0
     for attr in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
         flags |= getattr(subprocess, attr, 0)
-    return subprocess.Popen(
-        [
+    sp = Path(script_path)
+    if sp.suffix.lower() == ".ps1":
+        cmd = [
             "powershell.exe",
             "-NoProfile",
             "-NonInteractive",
@@ -931,8 +987,12 @@ def launch_updater_script(script_path: Path) -> subprocess.Popen:
             "-WindowStyle",
             "Hidden",
             "-File",
-            str(script_path),
-        ],
+            str(sp),
+        ]
+    else:
+        cmd = ["cmd.exe", "/d", "/c", str(sp)]
+    return subprocess.Popen(
+        cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

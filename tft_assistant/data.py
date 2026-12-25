@@ -422,10 +422,15 @@ class DataStore:
         pack["tiers"] = {}
         content = raw.get("tiers", {}).get("content", {}).get("content", {})
         for tier in content.get("tierList", []):
+            label = tier.get("label")
+            if not label:
+                continue
             for entry in tier.get("content", []):
-                identifier = catalog.resolve(entry["id"], "augments")
-                if identifier:
-                    pack["tiers"][identifier] = tier["label"]
+                raw_id = entry.get("id") if isinstance(entry, dict) else None
+                if not raw_id:
+                    continue
+                identifier = catalog.resolve(raw_id, "augments") or str(raw_id)
+                pack["tiers"][identifier] = label
         if pack.get("academy", {}).get("recipes"):
             pack["recipes"] = deepcopy(pack["academy"]["recipes"])
             pack["recipe_source"] = "TFT Academy"
